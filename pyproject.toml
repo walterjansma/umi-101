@@ -8,7 +8,7 @@ dependencies = [
     "lerobot[dataset,feetech,training]==0.6.1",
     "modal>=1.0",
     "numpy",
-    "opencv-python-headless",
+    "opencv-python>=4.13,<5",
     "pandas>=2.3.3",
     "pupil-apriltags>=1.0.4.post11",
     "scipy",
@@ -26,3 +26,7 @@ packages = ["src/umi101"]
 
 [dependency-groups]
 dev = ["pytest"]
+
+[tool.uv]
+# lerobot pulls in the headless build, which has no windows and overwrites the same cv2 folder.
+override-dependencies = ["opencv-python-headless ; sys_platform == 'never'"]
