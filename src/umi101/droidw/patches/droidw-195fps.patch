@@ -1,0 +1,1022 @@
+diff --git a/src/depth_video.py b/src/depth_video.py
+index a461307..aef2bb3 100644
+--- a/src/depth_video.py
++++ b/src/depth_video.py
+@@ -33,6 +33,11 @@ class DepthVideo:
+         self.wd = wd
+         self.counter = Value('i', 0) # current keyframe count
+         buffer = cfg['tracking']['buffer']
++        lean_video = os.environ.get('DROIDW_LEAN_VIDEO') == '1'
++        if lean_video and (cfg['mapping']['enable'] or cfg['gui'] or cfg['droidvis']
++                           or cfg['tracking']['uncertainty_params']['visualize']
++                           or os.environ.get('DROIDW_SKIP_DENSE_OUTPUT') != '1'):
++            raise ValueError('Lean observation stores require trajectory-only, no visualization or mapping')
+         self.printer = printer
+         self.metric_depth_reg = cfg['tracking']['backend']['metric_depth_reg']
+         if not self.metric_depth_reg:
+@@ -46,7 +51,7 @@ class DepthVideo:
+         ### state attributes ###
+         self.timestamp = torch.zeros(buffer, device=self.device, dtype=torch.float).share_memory_()
+         # To save gpu ram, we put images to cpu as it is never used
+-        self.images = torch.zeros(buffer, 3, ht, wd, device='cpu', dtype=torch.float32)
++        self.images = None if lean_video else torch.zeros(buffer, 3, ht, wd, device='cpu', dtype=torch.float32)
+ 
+         # whether the valid_depth_mask is calculated/updated, if dirty, not updated, otherwise, updated
+         self.dirty = torch.zeros(buffer, device=self.device, dtype=torch.bool).share_memory_()
+@@ -94,7 +99,7 @@ class DepthVideo:
+                 self.feature_downsample_factor = 14
+ 
+             # The followings are in cpu to save memory
+-            self.dino_feats = torch.zeros(buffer, ht//self.feature_downsample_factor, wd//self.feature_downsample_factor, n_features, device='cpu', dtype=torch.float).share_memory_()
++            self.dino_feats = None if lean_video else torch.zeros(buffer, ht//self.feature_downsample_factor, wd//self.feature_downsample_factor, n_features, device='cpu', dtype=torch.float).share_memory_()
+             self.dino_feats_resize = torch.zeros(buffer, n_features, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
+             self.uncertainties = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
+             # use kaiming normal initialization to initialize the affine weights
+@@ -122,7 +127,8 @@ class DepthVideo:
+             self.counter.value = index.max().item() + 1
+ 
+         self.timestamp[index] = item[0]
+-        self.images[index] = item[1].cpu()
++        if self.images is not None:
++            self.images[index] = item[1].cpu()
+ 
+         if item[2] is not None:
+             self.poses[index] = item[2]
+@@ -150,7 +156,8 @@ class DepthVideo:
+             self.inps[index] = item[8]
+ 
+         if len(item) > 9 and item[9] is not None:
+-            self.dino_feats[index] = item[9].cpu()
++            if self.dino_feats is not None:
++                self.dino_feats[index] = item[9].cpu()
+ 
+             if len(item[9].shape) == 3:
+                 self.dino_feats_resize[index] = F.interpolate(item[9].permute(2,0,1).unsqueeze(0),
+diff --git a/src/factor_graph.py b/src/factor_graph.py
+index b4eb1b1..c5e5057 100644
+--- a/src/factor_graph.py
++++ b/src/factor_graph.py
+@@ -1,5 +1,6 @@
+ import os
+ import torch
++from lietorch import SE3
+ import numpy as np
+ 
+ from src.modules.droid_net import CorrBlock, AltCorrBlock
+@@ -141,8 +142,12 @@ class FactorGraph:
+         if self.max_factors > 0 and self.ii.shape[0] + ii.shape[0] > self.max_factors \
+                 and self.corr is not None and remove:
+ 
+-            ix = torch.arange(len(self.age))[torch.argsort(self.age).cpu()]
+-            self.rm_factors(ix >= self.max_factors - ii.shape[0], store=True)
++            if os.environ.get('DROIDW_OLDEST_PRUNE') == '1' and getattr(self, '_research_local_running', False):
++                from graph_selection import oldest_removal
++                self.rm_factors(oldest_removal(self.age, len(ii), self.max_factors), store=True)
++            else:
++                ix = torch.arange(len(self.age))[torch.argsort(self.age).cpu()]
++                self.rm_factors(ix >= self.max_factors - ii.shape[0], store=True)
+ 
+         net = self.video.nets[ii].to(self.device).unsqueeze(0)
+ 
+@@ -204,7 +209,8 @@ class FactorGraph:
+         """ drop edges from factor graph """
+         with self.video.get_lock():         # clear all current kf params
+             self.video.timestamp[ix] = self.video.timestamp[ix+1]
+-            self.video.images[ix] = self.video.images[ix+1]
++            if self.video.images is not None:
++                self.video.images[ix] = self.video.images[ix+1]
+             self.video.dirty[ix] = self.video.dirty[ix+1]
+             self.video.npc_dirty[ix] = self.video.npc_dirty[ix+1]
+             self.video.poses[ix] = self.video.poses[ix+1]
+@@ -225,7 +231,8 @@ class FactorGraph:
+             self.video.fmaps[ix] = self.video.fmaps[ix+1]
+ 
+             if self.video.uncertainty_aware:
+-                self.video.dino_feats[ix] = self.video.dino_feats[ix+1]
++                if self.video.dino_feats is not None:
++                    self.video.dino_feats[ix] = self.video.dino_feats[ix+1]
+                 self.video.uncertainties[ix] = self.video.uncertainties[ix+1]
+ 
+         m = (self.ii_inac == ix) | (self.jj_inac == ix)
+@@ -250,6 +257,9 @@ class FactorGraph:
+     def update(self, t0=None, t1=None, itrs=2, use_inactive=False,
+                EP=1e-7, motion_only=False, enable_update_uncer=True, enable_udba=True, visualization_stage=False):
+         """ run update operator on factor graph """
++        if (not motion_only and self.video.counter.value > self.video.cfg['tracking']['warmup']
++                and os.environ.get('DROIDW_LOCAL_GN') == '1'):
++            itrs = 1
+ 
+         # motion features
+         with torch.amp.autocast('cuda', enabled=False):
+@@ -304,26 +314,57 @@ class FactorGraph:
+     @torch.amp.autocast('cuda',enabled=False)
+     @torch.no_grad()
+     def update_lowmem(self, t0=None, t1=None, itrs=2, use_inactive=False, EP=1e-7, steps=8, enable_wq=True, enable_update_uncer=True, enable_udba=True, visualization_stage=False, save_edges_weights=False):
++        itrs = int(os.environ.get('DROIDW_GLOBAL_GN', str(itrs)))
++        if itrs not in (1, 2):
++            raise ValueError('Global GN experiment supports one or two inner steps')
+         """ run update operator on factor graph - reduced memory implementation """
+ 
+         # alternate corr implementation
+         t = self.video.counter.value
+ 
+         num, rig, ch, ht, wd = self.video.fmaps.shape
+-        corr_op = AltCorrBlock(self.video.fmaps.view(1, num*rig, ch, ht, wd))
++        if os.environ.get('DROIDW_LIVE_CORR') == '1':
++            corr_op = AltCorrBlock(self.video.fmaps[:t].view(1, t*rig, ch, ht, wd))
++        else:
++            corr_op = AltCorrBlock(self.video.fmaps.view(1, num*rig, ch, ht, wd))
++
++        cached_chunks = None
++        chunk_size = int(os.environ.get('DROIDW_GRAPH_BATCH', '8'))
++        if os.environ.get('DROIDW_GRAPH_CACHE') == '1':
++            # This graph's topology is immutable throughout the inner solve.
++            # Materialize integer selections once instead of forcing GPU
++            # nonzero/unique synchronizations again on every recurrent round.
++            cached_chunks = []
++            for i in range(0, int(self.jj.max()) + 1, chunk_size):
++                v = ((self.ii >= i) & (self.ii < i + chunk_size)).nonzero().flatten()
++                if not v.numel():
++                    continue
++                iis, jjs = self.ii[v], self.jj[v]
++                cached_chunks.append((v, iis, jjs, torch.unique(iis)))
++            all_unique = torch.unique(self.ii)
+ 
++        settle = float(os.environ.get('DROIDW_GLOBAL_TOL', '0')) if steps > 2 and not self.video.metric_depth_reg else 0.0
++        stable_rounds = 0
++        executed = 0
+         for step in range(steps):
++            if settle > 0:
++                previous_pose = SE3(self.video.poses[:t].clone())
++                previous_disp = self.video.disps[:t].clone()
+             with torch.amp.autocast('cuda', enabled=False):
+                 coords1, mask = self.video.reproject(self.ii, self.jj)
+                 motn = torch.cat([coords1 - self.coords0, self.target - coords1], dim=-1)
+                 motn = motn.permute(0,1,4,2,3).clamp(-64.0, 64.0)
+-            s = 8
+-            for i in range(0, self.jj.max()+1, s):
+-                v = (self.ii >= i) & (self.ii < i + s)
+-                if v.sum() < 1:
+-                    continue
+-                iis = self.ii[v]
+-                jjs = self.jj[v]
++            if cached_chunks is None:
++                chunks = []
++                for i in range(0, self.jj.max()+1, 8):
++                    v = (self.ii >= i) & (self.ii < i + 8)
++                    if v.sum() < 1:
++                        continue
++                    iis, jjs = self.ii[v], self.jj[v]
++                    chunks.append((v, iis, jjs, torch.unique(iis)))
++            else:
++                chunks = cached_chunks
++            for v, iis, jjs, unique_iis in chunks:
+ 
+                 ht, wd = self.coords0.shape[0:2]
+                 corr1 = corr_op(coords1[:,v], rig * iis, rig * jjs + (iis == jjs).long())
+@@ -332,7 +373,7 @@ class FactorGraph:
+ 
+                     net, delta, weight, damping, upmask = \
+                         self.update_op(self.net[:,v], self.video.inps[None,iis], corr1, motn[:,v], iis, jjs)
+-                    self.video.upsample(torch.unique(iis), upmask)
++                    self.video.upsample(unique_iis, upmask)
+ 
+                 self.net[:,v] = net
+                 self.target[:,v] = coords1[:,v] + delta.float()
+@@ -341,9 +382,9 @@ class FactorGraph:
+                     weight *= self.static_valid_mask
+                 weight *= self.video.dynamic_valid_masks[iis][None, :, :, :, None]
+                 self.weight[:,v] = weight
+-                self.damping[torch.unique(iis)] = damping
++                self.damping[unique_iis] = damping
+ 
+-            damping = .2 * self.damping[torch.unique(self.ii)].contiguous() + EP
++            damping = .2 * self.damping[all_unique if cached_chunks is not None else torch.unique(self.ii)].contiguous() + EP
+ 
+             target = self.target
+             weight = self.weight
+@@ -356,6 +397,18 @@ class FactorGraph:
+                 enable_update_uncer=enable_update_uncer,
+                 enable_udba=enable_udba,
+                 visualization_stage=visualization_stage)
++            executed += 1
++            if settle > 0 and executed >= 3:
++                change = (SE3(self.video.poses[:t]) * previous_pose.inv()).log()
++                inverse_depth = previous_disp.flatten(1).median(dim=1).values.clamp_min(1e-4)
++                pixel_step = self.video.intrinsics[:t,0] * (change[:,:3].norm(dim=-1)*inverse_depth + change[:,3:].norm(dim=-1))
++                relative_depth = ((self.video.disps[:t]-previous_disp).abs()/previous_disp.abs().clamp_min(1e-4)).flatten(1).median(dim=1).values
++                stable = (pixel_step < settle).all() & (relative_depth < .005).all()
++                stable_rounds = stable_rounds + 1 if bool(stable) else 0
++                if stable_rounds >= 2:
++                    break
++        if settle > 0:
++            print(f'RESEARCH global convergence rounds={executed}/{steps} tolerance={settle}',flush=True)
+         # print all edges with the format of (i, j)
+         if save_edges_weights:
+             print("All Edges:", [(i.item(), j.item()) for i, j in zip(self.ii, self.jj)])
+diff --git a/src/frontend.py b/src/frontend.py
+index 3e037b2..8d5263e 100644
+--- a/src/frontend.py
++++ b/src/frontend.py
+@@ -1,5 +1,6 @@
+ import os
+ import torch
++from lietorch import SE3
+ from src.factor_graph import FactorGraph
+ from src.backend import Backend as LoopClosing
+ from torch.utils.tensorboard import SummaryWriter
+@@ -33,6 +34,8 @@ class Frontend:
+         self.frontend_max_factors = cfg['tracking']['frontend']['max_factors']
+ 
+         self.enable_loop = cfg['tracking']['frontend']['enable_loop']
++        self.last_loop_t = 0
++        self.research_loop_interval = max(1, int(os.environ.get('DROIDW_LOOP_INTERVAL', '1')))
+         self.loop_closing = LoopClosing(net, video, cfg)
+ 
+         self.enable_opt_dyn_mask = cfg['tracking']['frontend']['enable_opt_dyn_mask']
+@@ -58,12 +61,24 @@ class Frontend:
+         """ add edges, perform update """
+ 
+         self.t1 += 1
++        if os.environ.get('DROIDW_LOCAL_EDGES'):
++            # Only the running local graph is capped more tightly. The original
++            # bootstrap and the final global graph retain their full budgets.
++            self.graph.max_factors = int(os.environ['DROIDW_LOCAL_EDGES'])
++            self.graph._research_local_running = True
++        second_iterations = 0 if os.environ.get('DROIDW_SINGLE_LOCAL') == '1' else self.iters2
+         if self.graph.corr is not None:
+             self.graph.rm_factors(self.graph.age > self.max_age, store=True)
+ 
+         self.graph.add_proximity_factors(self.t1-5, max(self.t1-self.frontend_window, 0), 
+             rad=self.frontend_radius, nms=self.frontend_nms, thresh=self.frontend_thresh, beta=self.beta, remove=True)
+ 
++        tolerance = float(os.environ.get('DROIDW_LOCAL_TOL', '0'))
++        stable_local = False
++        if tolerance > 0:
++            start = max(1, self.t1-self.frontend_window)
++            before = SE3(self.video.poses[start:self.t1].clone())
++            old_disp = self.video.disps[start:self.t1].clone()
+         for itr in range(self.iters1):
+             if (itr == 1):
+                 visualization_stage = "Before"
+@@ -74,6 +89,13 @@ class Frontend:
+                 enable_udba=self.enable_opt_dyn_mask, 
+                 visualization_stage=visualization_stage)
+ 
++        if tolerance > 0:
++            change = (SE3(self.video.poses[start:self.t1]) * before.inv()).log()
++            inv_depth = old_disp.flatten(1).median(dim=1).values.clamp_min(1e-4)
++            step = self.video.intrinsics[start:self.t1,0] * (change[:,:3].norm(dim=-1)*inv_depth + change[:,3:].norm(dim=-1))
++            disparity_change = ((self.video.disps[start:self.t1]-old_disp).abs() / old_disp.abs().clamp_min(1e-3)).mean()
++            stable_local = bool((step < tolerance).all() & (disparity_change < 0.005))
++
+         # distance computation based on reproj(coords_i) - coords_i
+         d = self.video.distance([self.t1-2], [self.t1-1], beta=self.beta, bidirectional=True)
+         # Ssee self.max_consecutive_drop_of_keyframes in initi for explanation of the following process
+@@ -86,12 +108,13 @@ class Frontend:
+         else:       # successfully add a new keyframe
+             cur_t = self.video.counter.value
+             self.num_keyframes_dropped  = 0
+-            if self.enable_loop and cur_t > self.frontend_window:
++            if (self.enable_loop and cur_t > self.frontend_window
++                    and cur_t - self.last_loop_t >= self.research_loop_interval):
+                 n_kf, n_edge = self.loop_closing.loop_ba(t_start=0, t_end=cur_t, steps=self.iters2, 
+                                                          motion_only=False, local_graph=self.graph,
+                                                          enable_wq=True)
+                 if n_edge == 0:
+-                    for itr in range(self.iters2):
++                    for itr in range(second_iterations):
+                         visualization_stage = (itr == self.iters2 - 1)
+                         self.graph.update(t0=None, t1=None, use_inactive=True, 
+                             enable_update_uncer=self.enable_opt_dyn_mask, 
+@@ -99,7 +122,7 @@ class Frontend:
+                             visualization_stage=visualization_stage)
+                 self.last_loop_t = cur_t
+             else:
+-                for itr in range(self.iters2):
++                for itr in range(0 if stable_local else second_iterations):
+                     # visualization_stage = (itr == self.iters2 - 1)
+                     if (itr == self.iters2 - 1):
+                         visualization_stage = "After"
+@@ -136,13 +159,16 @@ class Frontend:
+         # initialize the disparity with mono disparity
+         # self.video.init_w_mono_disp(start_idx=0, end_idx=self.t1)
+ 
+-        for itr in range(8):
++        bootstrap_iterations = int(os.environ.get('DROIDW_BOOTSTRAP_ITERS', '8'))
++        if not 2 <= bootstrap_iterations <= 8:
++            raise ValueError('Bootstrap iterations must be between 2 and 8')
++        for itr in range(bootstrap_iterations):
+             self.graph.update(1, use_inactive=True, 
+                 enable_update_uncer=self.enable_opt_dyn_mask, enable_udba=False, motion_only=False)     # start update pose
+ 
+         self.graph.add_proximity_factors(0, 0, rad=2, nms=2, thresh=self.frontend_thresh, remove=False)
+ 
+-        for itr in range(8):
++        for itr in range(bootstrap_iterations):
+             visualization_stage = "Null"
+             self.graph.update(1, use_inactive=True, 
+                 enable_update_uncer=self.enable_opt_dyn_mask, enable_udba=self.enable_opt_dyn_mask, 
+diff --git a/src/modules/droid_net/corr.py b/src/modules/droid_net/corr.py
+index 2ef6466..399d227 100755
+--- a/src/modules/droid_net/corr.py
++++ b/src/modules/droid_net/corr.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import os
+ import torch
+ import torch.nn.functional as F
+ 
+@@ -145,6 +146,9 @@ class AltCorrBlock:
+         return corr
+ 
+     def __call__(self, coords, ii, jj):
++        if os.environ.get('DROIDW_FAST_ALTCORR') == '1' and coords.ndim == 5 and not torch.is_grad_enabled():
++            from .fast_altcorr import correlate
++            return correlate(self.pyramid, coords, ii, jj, self.radius)
+         squeeze_output = False
+         if len(coords.shape) == 5:
+             coords = coords.unsqueeze(dim=-2)
+diff --git a/src/motion_filter.py b/src/motion_filter.py
+index 9e3d7a8..22e0b9b 100644
+--- a/src/motion_filter.py
++++ b/src/motion_filter.py
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ import lietorch
+ 
+@@ -65,7 +66,17 @@ class MotionFilter:
+         inputs = inputs.sub_(self.MEAN).div_(self.STDV)
+ 
+         # extract features
+-        gmap = self.__feature_encoder(inputs)       # [1, 128, 45, 80]
++        prefetched = getattr(self, '_prefetched_fmaps', {})
++        gmap = prefetched.pop(int(tstamp)) if int(tstamp) in prefetched else self.__feature_encoder(inputs)
++        if os.environ.get('DROIDW_FMAP_CACHE') == '1':
++            if not hasattr(self.video, '_research_fmaps'):
++                self.video._research_fmaps = {}
++                self.video._research_fmap_bytes = 0
++            needed = gmap.numel() * gmap.element_size()
++            # Bounded per-record cache; fallback to normal encoding if full.
++            if self.video._research_fmap_bytes + needed <= 768 * 1024 * 1024:
++                self.video._research_fmaps[int(tstamp)] = gmap.detach().clone()
++                self.video._research_fmap_bytes += needed
+         current_dynamic_valid_mask = load_dynamic_valid_mask(
+             self.cfg,
+             tstamp,
+diff --git a/src/slam.py b/src/slam.py
+index 5f33842..15d642f 100755
+--- a/src/slam.py
++++ b/src/slam.py
+@@ -154,9 +154,12 @@ class SLAM:
+ 
+         self.ba = Backend(self.droid_net, self.video, self.cfg)
+         torch.cuda.empty_cache()
+-        self.ba.dense_ba(7, enable_udba=self.cfg['tracking']['frontend']['enable_opt_dyn_mask'])
++        rounds = tuple(map(int, os.environ.get('DROIDW_BA_ITERS', '7,12').split(',')))
++        if len(rounds) != 2 or min(rounds) < 1:
++            raise ValueError('Two positive final BA budgets required')
++        self.ba.dense_ba(rounds[0], enable_udba=self.cfg['tracking']['frontend']['enable_opt_dyn_mask'])
+         torch.cuda.empty_cache()
+-        self.ba.dense_ba(12, enable_udba=self.cfg['tracking']['frontend']['enable_opt_dyn_mask'], save_edges_weights=False)
++        self.ba.dense_ba(rounds[1], enable_udba=self.cfg['tracking']['frontend']['enable_opt_dyn_mask'], save_edges_weights=False)
+         self.printer.print("Final Global BA Done!", FontColor.TRACKER)
+ 
+         if metric_depth_reg_activated:
+diff --git a/src/tracker.py b/src/tracker.py
+index 50366ba..bd44389 100644
+--- a/src/tracker.py
++++ b/src/tracker.py
+@@ -10,9 +10,25 @@ from src.utils.datasets import RGB_NoPose
+ from src.utils.eval_traj import kf_traj_eval, full_traj_eval
+ from src.utils.sys_timer import timer
+ import os
++import itertools
+ from torch.utils.tensorboard import SummaryWriter
+ 
+ class Tracker:
++    def feature_prefetch(self, frames):
++        """Batch only the immutable encoder; consume every frame in original order."""
++        iterator = iter(frames)
++        while True:
++            batch = list(itertools.islice(iterator, 16))
++            if not batch:
++                return
++            images = torch.stack([frame[1] for frame in batch]).to(self.device)
++            images = images.sub_(self.motion_filter.MEAN).div_(self.motion_filter.STDV)
++            with torch.inference_mode(), torch.amp.autocast('cuda', enabled=True):
++                maps = self.net.fnet(images)
++            self.motion_filter._prefetched_fmaps = {int(frame[0]): maps[i] for i,frame in enumerate(batch)}
++            yield from batch
++            self.motion_filter._prefetched_fmaps.clear()
++
+     def __init__(self, slam, pipe:Connection, event_writer: SummaryWriter):
+         self.cfg = slam.cfg
+         self.device = self.cfg['device']
+@@ -70,7 +86,10 @@ class Tracker:
+             profiler.start()
+         # for (timestamp, image, _, _) in tqdm(stream):
+         prefetch_workers = int(os.environ.get("DROIDW_FRAME_PREFETCH_WORKERS", "4"))
+-        for i, frame in enumerate(ordered_frame_prefetch(stream, prefetch_workers)):
++        frames = ordered_frame_prefetch(stream, prefetch_workers)
++        if os.environ.get('DROIDW_BATCH_FNET') == '1':
++            frames = self.feature_prefetch(frames)
++        for i, frame in enumerate(frames):
+             timestamp, image, _, _ = frame
+             with torch.no_grad():
+                 starting_count = self.video.counter.value
+diff --git a/src/trajectory_filler.py b/src/trajectory_filler.py
+index 44ab5e0..57cd11b 100644
+--- a/src/trajectory_filler.py
++++ b/src/trajectory_filler.py
+@@ -45,6 +45,22 @@ class PoseTrajectoryFiller:
+ 
+     def __fill(self, timestamps, images, depths, intrinsics, dino_features):
+         """ fill operator """
++        if os.environ.get('DROIDW_REUSE_KEY_POSES') == '1':
++            key_times = self.video.timestamp[:self.video.counter.value]
++            requested = torch.as_tensor(timestamps, device=self.device)
++            left = torch.searchsorted(key_times, requested).clamp(max=len(key_times)-1)
++            exact = key_times[left] == requested
++            if bool(exact.any()):
++                output = self.video.poses[left].clone()
++                pending = (~exact).nonzero().flatten().tolist()
++                if pending:
++                    solved = self.__fill([timestamps[i] for i in pending],
++                        [images[i] for i in pending],
++                        None if depths is None else [depths[i] for i in pending],
++                        [intrinsics[i] for i in pending],
++                        None if dino_features is None else [dino_features[i] for i in pending])[0]
++                    output[~exact] = solved.data
++                return [SE3(output)]
+         tt = torch.tensor(timestamps, device=self.device)
+         images = torch.stack(images, dim=0)
+         if depths is not None:
+@@ -62,7 +78,7 @@ class PoseTrajectoryFiller:
+         Ps = SE3(self.video.poses[:N])
+ 
+         # found the location of current timestamp in keyframe queue
+-        t0 = torch.tensor([ts[ts<=t].shape[0] - 1 for t in timestamps])
++        t0 = torch.searchsorted(ts, tt, right=True) - 1
+         t1 = torch.where(t0 < N-1, t0+1, t0)
+ 
+         # time interval between nearby keyframes
+@@ -75,7 +91,11 @@ class PoseTrajectoryFiller:
+ 
+         # extract features (no need for context features)
+         inputs = inputs.sub_(self.MEAN).div_(self.STDV)
+-        fmap = self.__feature_encoder(inputs)
++        cache = getattr(self.video, '_research_fmaps', {})
++        if all(int(t) in cache for t in timestamps):
++            fmap = torch.stack([cache[int(t)] for t in timestamps], dim=0)
++        else:
++            fmap = self.__feature_encoder(inputs)
+ 
+         # temporally put the non-keyframe at the end of keyframe queue
+         self.video.counter.value += M
+@@ -92,8 +112,29 @@ class PoseTrajectoryFiller:
+         graph.add_factors(t0.cuda(), torch.arange(N, N+M).cuda())
+         graph.add_factors(t1.cuda(), torch.arange(N, N+M).cuda())
+ 
+-        for _ in range(12):
++        fill_iterations = int(os.environ.get('DROIDW_FILL_ITERS', '12'))
++        if fill_iterations < 1:
++            raise ValueError('Positive trajectory-filling budget required')
++        tolerance = float(os.environ.get('DROIDW_FILL_TOL', '0'))
++        stable_rounds = 0
++        executed_rounds = 0
++        if tolerance > 0:
++            # Convert local camera increments to approximate feature-pixel motion.
++            inverse_depth = self.video.disps[t0].flatten(1).median(dim=1).values.clamp_min(1e-4)
++            focal = intrinsics[:,0].to(self.device) / 8.0
++        for _ in range(fill_iterations):
++            if tolerance > 0:
++                previous = SE3(self.video.poses[N:N+M].clone())
+             graph.update(N, N+M, motion_only=True, enable_update_uncer=False, enable_udba=True)
++            executed_rounds += 1
++            if tolerance > 0 and executed_rounds >= 3:
++                change = (SE3(self.video.poses[N:N+M]) * previous.inv()).log()
++                pixel_step = focal * (change[:,:3].norm(dim=-1) * inverse_depth + change[:,3:].norm(dim=-1))
++                stable_rounds = stable_rounds + 1 if bool((pixel_step < tolerance).all()) else 0
++                if stable_rounds >= 2:
++                    break
++        if tolerance > 0:
++            print(f'RESEARCH filler frames={M} rounds={executed_rounds}/{fill_iterations}', flush=True)
+ 
+         Gs = SE3(self.video.poses[N:N+M].clone())
+         self.video.counter.value -= M
+@@ -135,7 +176,7 @@ class PoseTrajectoryFiller:
+             else:
+                 dino_features = None
+ 
+-            if len(timestamps) == 16:
++            if len(timestamps) == int(os.environ.get('DROIDW_FILL_BATCH', '16')):
+                 pose_list += self.__fill(timestamps, images, None, intrinsics, dino_features)
+                 if dino_features is not None:
+                     dino_feats += dino_features 
+diff --git a/src/utils/datasets.py b/src/utils/datasets.py
+index e6a344a..67929f4 100644
+--- a/src/utils/datasets.py
++++ b/src/utils/datasets.py
+@@ -158,7 +158,11 @@ class BaseDataset(Dataset):
+ 
+     def get_color(self,index):
+         color_path = self.color_paths[index]
+-        color_data_fullsize = cv2.imread(color_path)
++        if getattr(self, 'stream_manifest', None):
++            from stream_protocol import wait_file
++            wait_file(color_path, self.stream_manifest['cancel'])
++        from stream_protocol import read_bgr
++        color_data_fullsize = read_bgr(color_path)
+         if self.distortion is not None:
+             K = np.eye(3)
+             K[0, 0], K[0, 2], K[1, 1], K[1, 2] = self.fx_orig, self.cx_orig, self.fy_orig, self.cy_orig
+@@ -203,7 +207,8 @@ class BaseDataset(Dataset):
+     def get_color_full_resol(self,index):
+         # not used now
+         color_path = self.color_paths[index]
+-        color_data_fullsize = cv2.imread(color_path)
++        from stream_protocol import read_bgr
++        color_data_fullsize = read_bgr(color_path)
+         if self.distortion is not None:
+             K = np.eye(3)
+             K[0, 0], K[0, 2], K[1, 1], K[1, 2] = self.fx_orig, self.cx_orig, self.fy_orig, self.cy_orig
+@@ -479,8 +484,12 @@ class RGB_NoPose(BaseDataset):
+     def __init__(self, cfg, device='cuda:0'
+                  ):
+         super(RGB_NoPose, self).__init__(cfg, device)
++        from stream_protocol import manifest
++        self.stream_manifest = manifest(self.input_folder)
+         # list all png or jpg files in the input_folder
+-        if cfg['dataset'] == 'droidw':
++        if self.stream_manifest:
++            self.color_paths = self.stream_manifest['paths']
++        elif cfg['dataset'] == 'droidw':
+             self.color_paths = sorted(glob.glob(f'{self.input_folder}/images_anonymized/*.jpg'))
+         else:
+             self.color_paths = sorted(
+diff --git a/src/dynamic_mask.py b/src/dynamic_mask.py
+index 1298adc..29e3f6f 100644
+--- a/src/dynamic_mask.py
++++ b/src/dynamic_mask.py
+@@ -26,8 +26,16 @@ def load_dynamic_valid_mask(
+ 
+     directory = Path(dynamic_cfg["directory"])
+     path = directory / f"{int(timestamp):06d}.png"
++    from stream_protocol import manifest, wait_file
++    if '_stream_manifest' not in dynamic_cfg:
++        dynamic_cfg['_stream_manifest'] = manifest(directory)
++    stream = dynamic_cfg['_stream_manifest']
++    if stream:
++        wait_file(path,stream['cancel'])
+     mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+     if mask is None:
++        if stream:
++            raise RuntimeError(f'Failed to decode published operator mask: {path}')
+         return torch.ones((height, width), device=device, dtype=dtype)
+ 
+     excluded = cv2.resize(mask, (width, height), interpolation=cv2.INTER_AREA)
+diff --git a/src/modules/droid_net/fast_altcorr.py b/src/modules/droid_net/fast_altcorr.py
+new file mode 100644
+index 0000000..0a3c1d8
+--- /dev/null
++++ b/src/modules/droid_net/fast_altcorr.py
+@@ -0,0 +1,70 @@
++"""Inference-only FP32 accumulation for DROID's sparse correlation queries.
++
++Preserves all feature channels, pyramid levels, zero padding, and x-major
++neighborhood order. No TF32 or lower-precision accumulation.
++"""
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _query(F1, F2, XY, II, JJ, OUT,
++           H: tl.constexpr, W: tl.constexpr, H2: tl.constexpr, W2: tl.constexpr,
++           C: tl.constexpr, R: tl.constexpr, LEVEL: tl.constexpr,
++           LEVELS: tl.constexpr, BC: tl.constexpr, BK: tl.constexpr):
++    p = tl.program_id(0)
++    e = tl.program_id(1)
++    i = tl.load(II + e)
++    j = tl.load(JJ + e)
++    x = tl.load(XY + (e * H * W + p) * 2) / (2 ** LEVEL)
++    y = tl.load(XY + (e * H * W + p) * 2 + 1) / (2 ** LEVEL)
++    x0 = tl.floor(x).to(tl.int32) - R
++    y0 = tl.floor(y).to(tl.int32) - R
++    dx = x - tl.floor(x)
++    dy = y - tl.floor(y)
++    rd: tl.constexpr = 2 * R + 1
++    k = tl.arange(0, BK)
++    c = tl.arange(0, BC)
++    xx = x0 + k // (rd + 1)
++    yy = y0 + k % (rd + 1)
++    a = tl.load(F1 + (i * H * W + p) * C + c, c < C, 0).to(tl.float32)
++    b = tl.load(F2 + ((j * H2 + yy[:, None]) * W2 + xx[:, None]) * C + c[None, :],
++                (k[:, None] < (rd + 1) ** 2) & (xx[:, None] >= 0)
++                & (xx[:, None] < W2) & (yy[:, None] >= 0)
++                & (yy[:, None] < H2) & (c[None, :] < C), 0).to(tl.float32)
++    dots = tl.sum(b * a[None, :], axis=1)
++    # Input neighborhood is an (rd+1)^2 grid. Output flattens x then y,
++    # matching the original CUDA kernel rather than the usual y-major order.
++    q = tl.arange(0, BK)
++    ix = q // rd
++    iy = q % rd
++    base = ix * (rd + 1) + iy
++    safe = tl.minimum(base, (rd + 1) ** 2 - rd - 3)
++    nw = tl.gather(dots, safe, axis=0)
++    ne = tl.gather(dots, safe + rd + 1, axis=0)
++    sw = tl.gather(dots, safe + 1, axis=0)
++    se = tl.gather(dots, safe + rd + 2, axis=0)
++    value = nw * ((1-dx)*(1-dy)) + ne * (dx*(1-dy)) + sw * ((1-dx)*dy) + se * (dx*dy)
++    offset = ((e * LEVELS * rd * rd + LEVEL * rd * rd + q) * H * W + p)
++    tl.store(OUT + offset, value, q < rd * rd)
++
++
++def correlate(pyramid, coords, ii, jj, radius):
++    if coords.ndim != 5 or coords.shape[0] != 1:
++        raise ValueError('Fast correlation supports one inference sequence, one query per pixel')
++    if coords.requires_grad or any(x.requires_grad for x in pyramid):
++        raise ValueError('Inference-only kernel; training must use original autograd path')
++    _, edges, height, width, _ = coords.shape
++    channels = pyramid[0].shape[-1]
++    levels = len(pyramid)
++    coords = coords.contiguous()
++    ii, jj = ii.contiguous(), jj.contiguous()
++    out = torch.empty((1, edges, levels*(2*radius+1)**2, height, width),
++                      device=coords.device, dtype=torch.float32)
++    for level, target in enumerate(pyramid):
++        _query[(height*width, edges)](pyramid[0], target, coords, ii, jj, out,
++             height, width, target.shape[2], target.shape[3], channels,
++             radius, level, levels, triton.next_power_of_2(channels),
++             triton.next_power_of_2((2*radius+2)**2), num_warps=4, enable_fp_fusion=False)
++    return out
+diff --git a/src/lib/droid.cpp b/src/lib/droid.cpp
+index 38f40e0..f6b28f1 100755
+--- a/src/lib/droid.cpp
++++ b/src/lib/droid.cpp
+@@ -288,7 +288,16 @@ torch::Tensor affine_gradient_test_cuda(torch::Tensor, torch::Tensor, torch::Ten
+ std::vector<torch::Tensor> dino_tiling_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int);
+ std::vector<torch::Tensor> uncertainty_tiling_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, int);
+ 
++torch::Tensor solver_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int);
++torch::Tensor solver_index_ownership_test_cuda(torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,int);
++torch::Tensor solver_replay_cuda(std::vector<torch::Tensor>, int, float, float);
++std::vector<torch::Tensor> schur_cache_test_cuda(torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,int,int);
++
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("solver_test", &solver_test_cuda);
++  m.def("solver_index_ownership_test", &solver_index_ownership_test_cuda);
++  m.def("solver_replay", &solver_replay_cuda);
++  m.def("schur_cache_test", &schur_cache_test_cuda);
+   m.def("affine_gradient_test", &affine_gradient_test_cuda);
+   m.def("dino_tiling_test", &dino_tiling_test_cuda);
+   m.def("uncertainty_tiling_test", &uncertainty_tiling_test_cuda);
+diff --git a/src/lib/droid_kernels.cu b/src/lib/droid_kernels.cu
+index 7a0156d..14dd5ee 100755
+--- a/src/lib/droid_kernels.cu
++++ b/src/lib/droid_kernels.cu
+@@ -33,6 +33,8 @@ typedef Eigen::Triplet<double> T;
+ typedef std::vector<std::vector<long>> graph_t;
+ typedef std::vector<torch::Tensor> tensor_list_t;
+ 
++#include "solver_cache.h"
++
+ 
+ 
+ #define MIN_DEPTH 0.25
+@@ -1241,8 +1243,11 @@ class SparseBlock {
+ 
+     Eigen::SparseMatrix<double> A;
+     Eigen::VectorX<double> b;
++    int assembly_role = -1;
++    std::vector<torch::Tensor> captured_terms;
+ 
+     SparseBlock(int N, int M) : N(N), M(M) {
++      assembly_role = solver_assembly_slot++;
+       A = Eigen::SparseMatrix<double>(N*M, N*M);
+       b = Eigen::VectorXd::Zero(N*M);
+     }
+@@ -1252,10 +1257,26 @@ class SparseBlock {
+ 
+     void update_lhs(torch::Tensor As, torch::Tensor ii, torch::Tensor jj) {
+ 
++      if (gpu_solver_enabled(N)) {
++        // CPU index tensors may alias temporary std::vectors in schur_block.
++        // The GPU path consumes them only after that function returns.
++        captured_terms = {As, ii.is_cuda() ? ii : ii.clone(),
++                             jj.is_cuda() ? jj : jj.clone()};
++        return;
++      }
++
+       auto As_cpu = As.to(torch::kCPU).to(torch::kFloat64);
+       auto ii_cpu = ii.to(torch::kCPU).to(torch::kInt64);
+       auto jj_cpu = jj.to(torch::kCPU).to(torch::kInt64);
+ 
++      if (std::getenv("DROIDW_CAPTURE_SYSTEMS")) {
++        captured_terms = {As_cpu.clone(), ii_cpu.clone(), jj_cpu.clone()};
++      }
++      if (solver_cache_enabled()) {
++        cached_matrix_assembly(A, As_cpu, ii_cpu, jj_cpu, M, assembly_role);
++        return;
++      }
++
+       auto As_acc = As_cpu.accessor<double,3>();
+       auto ii_acc = ii_cpu.accessor<long,1>();
+       auto jj_acc = jj_cpu.accessor<long,1>();
+@@ -1278,9 +1299,19 @@ class SparseBlock {
+     }
+ 
+     void update_rhs(torch::Tensor bs, torch::Tensor ii) {
++      if (gpu_solver_enabled(N)) {
++        captured_terms.push_back(bs);
++        captured_terms.push_back(ii.is_cuda() ? ii : ii.clone());
++        return;
++      }
+       auto bs_cpu = bs.to(torch::kCPU).to(torch::kFloat64);
+       auto ii_cpu = ii.to(torch::kCPU).to(torch::kInt64);
+ 
++      if (std::getenv("DROIDW_CAPTURE_SYSTEMS")) {
++        captured_terms.push_back(bs_cpu.clone());
++        captured_terms.push_back(ii_cpu.clone());
++      }
++
+       auto bs_acc = bs_cpu.accessor<double,2>();
+       auto ii_acc = ii_cpu.accessor<long,1>();
+ 
+@@ -1295,7 +1326,10 @@ class SparseBlock {
+     }
+ 
+     SparseBlock operator-(const SparseBlock& S) {
+-      return SparseBlock(A - S.A, b - S.b, N, M);
++      SparseBlock result(A - S.A, b - S.b, N, M);
++      result.captured_terms = captured_terms;
++      result.captured_terms.insert(result.captured_terms.end(), S.captured_terms.begin(), S.captured_terms.end());
++      return result;
+     }
+ 
+     std::tuple<torch::Tensor, torch::Tensor> get_dense() {
+@@ -1313,11 +1347,20 @@ class SparseBlock {
+ 
+     torch::Tensor solve(const float lm=0.0001, const float ep=0.1) {
+ 
++      if (gpu_solver_enabled(N)) {
++        pybind11::gil_scoped_acquire gil;
++        return pybind11::module_::import("gpu_solver_runtime").attr("solve")(
++            captured_terms, N, double(lm), double(ep)).cast<torch::Tensor>();
++      }
++
+       torch::Tensor dx;
+ 
+       Eigen::SparseMatrix<double> L(A);
+       L.diagonal().array() += ep + lm * L.diagonal().array();
+ 
++      capture_solver_system(captured_terms, L, b, N, lm, ep);
++      if (solver_cache_enabled()) return cached_eigen_solve(L, b, N, M);
++
+       Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> solver;
+       solver.compute(L);
+ 
+@@ -1341,6 +1384,76 @@ class SparseBlock {
+ };
+ 
+ 
++torch::Tensor solver_test_cuda(torch::Tensor values, torch::Tensor ii, torch::Tensor jj,
++    torch::Tensor rhs, torch::Tensor ri, int n) {
++  solver_assembly_slot = 0;
++  SparseBlock a(n, 6);
++  a.update_lhs(values, ii, jj);
++  a.update_rhs(rhs, ri);
++  return a.solve(1e-5, 1e-2);
++}
++
++torch::Tensor solver_index_ownership_test_cuda(torch::Tensor values, torch::Tensor ii,
++    torch::Tensor jj, torch::Tensor rhs, torch::Tensor ri, int n) {
++  solver_assembly_slot = 0;
++  SparseBlock a(n,6);
++  auto ic=ii.cpu().contiguous(), jc=jj.cpu().contiguous(), rc=ri.cpu().contiguous();
++  std::vector<long> iv(ic.data_ptr<long>(),ic.data_ptr<long>()+ic.numel());
++  std::vector<long> jv(jc.data_ptr<long>(),jc.data_ptr<long>()+jc.numel());
++  std::vector<long> rv(rc.data_ptr<long>(),rc.data_ptr<long>()+rc.numel());
++  auto opts=torch::TensorOptions().dtype(torch::kInt64);
++  a.update_lhs(values,torch::from_blob(iv.data(),{long(iv.size())},opts),
++                      torch::from_blob(jv.data(),{long(jv.size())},opts));
++  a.update_rhs(rhs,torch::from_blob(rv.data(),{long(rv.size())},opts));
++  // Deterministically invalidate caller-owned contents before deferred solve.
++  std::fill(iv.begin(),iv.end(),-1);
++  std::fill(jv.begin(),jv.end(),-1);
++  std::fill(rv.begin(),rv.end(),-1);
++  return a.solve(1e-5,1e-2);
++}
++
++torch::Tensor solver_replay_cuda(std::vector<torch::Tensor> terms, int n, float lm, float ep) {
++  TORCH_CHECK(terms.size() == 5 || terms.size() == 10, "Expected A and optional Schur terms");
++  solver_assembly_slot = 0;
++  SparseBlock a(n,6);
++  a.update_lhs(terms[0],terms[1],terms[2]);
++  a.update_rhs(terms[3],terms[4]);
++  if (terms.size() == 5) return a.solve(lm,ep);
++  SparseBlock s(n,6);
++  s.update_lhs(terms[5],terms[6],terms[7]);
++  s.update_rhs(terms[8],terms[9]);
++  return (a-s).solve(lm,ep);
++}
++
++struct SchurIndexCache {
++  int t0 = -1, t1 = -1;
++  std::vector<long> ii, jj, kk;
++  torch::Tensor ix, jx, rows, cols;
++};
++
++static SparseBlock schur_from_indices(torch::Tensor E, torch::Tensor Q, torch::Tensor w,
++    torch::Tensor ix, torch::Tensor jx, torch::Tensor rows, torch::Tensor cols,
++    torch::Tensor rhs_rows, int p) {
++  auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
++  auto s = torch::zeros({ix.size(0),6,6},opts);
++  auto v = torch::zeros({jx.size(0),6},opts);
++  EEt6x6_kernel<<<ix.size(0),THREADS>>>(
++      E.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++      Q.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      ix.packed_accessor32<long,2,torch::RestrictPtrTraits>(),
++      s.packed_accessor32<float,3,torch::RestrictPtrTraits>());
++  Ev6x1_kernel<<<jx.size(0),THREADS>>>(
++      E.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++      Q.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      w.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      jx.packed_accessor32<long,2,torch::RestrictPtrTraits>(),
++      v.packed_accessor32<float,2,torch::RestrictPtrTraits>());
++  SparseBlock result(p,6);
++  result.update_lhs(s,rows,cols);
++  result.update_rhs(v,rhs_rows);
++  return result;
++}
++
+ SparseBlock schur_block(torch::Tensor E,
+                         torch::Tensor Q,
+                         torch::Tensor w,
+@@ -1355,6 +1468,20 @@ SparseBlock schur_block(torch::Tensor E,
+   torch::Tensor jj_cpu = jj.to(torch::kCPU);
+   torch::Tensor kk_cpu = kk.to(torch::kCPU);
+ 
++  static thread_local SchurIndexCache index_cache;
++  const bool cache_indices = std::getenv("DROIDW_SCHUR_BOOKKEEPING") != nullptr;
++  std::vector<long> cache_ii, cache_jj, cache_kk;
++  if (cache_indices) {
++    cache_ii.assign(ii_cpu.data_ptr<long>(),ii_cpu.data_ptr<long>()+ii_cpu.numel());
++    cache_jj.assign(jj_cpu.data_ptr<long>(),jj_cpu.data_ptr<long>()+jj_cpu.numel());
++    cache_kk.assign(kk_cpu.data_ptr<long>(),kk_cpu.data_ptr<long>()+kk_cpu.numel());
++    if (index_cache.t0 == t0 && index_cache.t1 == t1 && index_cache.ii == cache_ii &&
++        index_cache.jj == cache_jj && index_cache.kk == cache_kk) {
++      return schur_from_indices(E,Q,w,index_cache.ix,index_cache.jx,index_cache.rows,
++          index_cache.cols,jj_cpu-t0,t1-t0);
++    }
++  }
++
+   const int P = t1 - t0;
+   const long* ii_data = ii_cpu.data_ptr<long>();
+   const long* jj_data = jj_cpu.data_ptr<long>();
+@@ -1405,6 +1532,14 @@ SparseBlock schur_block(torch::Tensor E,
+   torch::Tensor jj2_cpu = torch::from_blob(jj_list.data(), {long(jj_list.size())}, 
+     torch::TensorOptions().dtype(torch::kInt64)).view({-1});
+ 
++  if (cache_indices) {
++    index_cache.t0=t0; index_cache.t1=t1;
++    index_cache.ii=std::move(cache_ii); index_cache.jj=std::move(cache_jj); index_cache.kk=std::move(cache_kk);
++    index_cache.ix=ix_cuda; index_cache.jx=jx_cuda;
++    // from_blob aliases temporary std::vectors; the cache must own its copies.
++    index_cache.rows=ii2_cpu.clone(); index_cache.cols=jj2_cpu.clone();
++  }
++
+   torch::Tensor S = torch::zeros({ix_cuda.size(0), 6, 6}, 
+     torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+ 
+@@ -1433,6 +1568,13 @@ SparseBlock schur_block(torch::Tensor E,
+ }
+ 
+ 
++std::vector<torch::Tensor> schur_cache_test_cuda(torch::Tensor E, torch::Tensor Q, torch::Tensor w,
++    torch::Tensor ii, torch::Tensor jj, torch::Tensor kk, int t0, int t1) {
++  solver_assembly_slot=0;
++  auto result=schur_block(E,Q,w,ii,jj,kk,t0,t1).get_dense();
++  return {std::get<0>(result),std::get<1>(result)};
++}
++
+ __device__ inline float bilinear_at(
+     const torch::PackedTensorAccessor32<float,4,torch::RestrictPtrTraits>& feat, // [N,C,H,W]
+     int b, int c, float u, float v) {
+@@ -1968,6 +2110,8 @@ std::vector<torch::Tensor> ba_cuda(
+ 
+   for (int itr=0; itr<iterations; itr++) {
+ 
++    solver_assembly_slot = 0;
++
+     projective_transform_kernel<<<num, THREADS>>>(
+       targets.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+       weights.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+diff --git a/src/lib/solver_cache.h b/src/lib/solver_cache.h
+new file mode 100644
+index 0000000..b8a075e
+--- /dev/null
++++ b/src/lib/solver_cache.h
+@@ -0,0 +1,97 @@
++// Experimental CPU sparse-structure cache; one private copy per lens process.
++#include <array>
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <torch/serialize.h>
++
++static thread_local int solver_assembly_slot = 0;
++static bool solver_cache_enabled() { return std::getenv("DROIDW_EIGEN_CACHE") != nullptr; }
++static bool gpu_solver_enabled(int n) {
++  const char* mode = std::getenv("DROIDW_GPU_SOLVER");
++  const char* threshold = std::getenv("DROIDW_GPU_SOLVER_MIN_POSES");
++  return mode && n >= (threshold ? std::atoi(threshold) : 64);
++}
++
++struct AssemblyCache {
++  int rows = -1, block = -1;
++  std::vector<long> ii, jj;
++  Eigen::SparseMatrix<double> pattern;
++  std::vector<int> slots;
++};
++
++static void cached_matrix_assembly(Eigen::SparseMatrix<double>& out,
++    torch::Tensor values, torch::Tensor ii, torch::Tensor jj, int block, int role) {
++  static thread_local std::array<AssemblyCache, 2> caches;
++  TORCH_CHECK(role >= 0 && role < 2, "Unexpected sparse assembly role");
++  auto& c = caches[role];
++  std::vector<long> iv(ii.data_ptr<long>(), ii.data_ptr<long>() + ii.numel());
++  std::vector<long> jv(jj.data_ptr<long>(), jj.data_ptr<long>() + jj.numel());
++  if (c.rows != out.rows() || c.block != block || c.ii != iv || c.jj != jv) {
++    c.rows = out.rows(); c.block = block; c.ii = iv; c.jj = jv;
++    std::vector<Eigen::Triplet<double>> triplets;
++    for (size_t n = 0; n < iv.size(); ++n) {
++      if (iv[n] < 0 || jv[n] < 0) continue;
++      for (int r = 0; r < block; ++r) for (int k = 0; k < block; ++k)
++        triplets.emplace_back(block*iv[n]+r, block*jv[n]+k, 1.0);
++    }
++    c.pattern.resize(c.rows, c.rows);
++    c.pattern.setFromTriplets(triplets.begin(), triplets.end());
++    c.pattern.makeCompressed();
++    std::map<std::pair<int,int>, int> offsets;
++    for (int col = 0; col < c.pattern.outerSize(); ++col)
++      for (int k = c.pattern.outerIndexPtr()[col]; k < c.pattern.outerIndexPtr()[col+1]; ++k)
++        offsets[{c.pattern.innerIndexPtr()[k], col}] = k;
++    c.slots.assign(iv.size()*block*block, -1);
++    for (size_t n = 0; n < iv.size(); ++n) {
++      if (iv[n] < 0 || jv[n] < 0) continue;
++      for (int r = 0; r < block; ++r) for (int k = 0; k < block; ++k)
++        c.slots[n*block*block+r*block+k] = offsets.at({block*iv[n]+r,block*jv[n]+k});
++    }
++  }
++  out = c.pattern;
++  std::fill(out.valuePtr(), out.valuePtr()+out.nonZeros(), 0.0);
++  const double* v = values.data_ptr<double>();
++  // Preserve original duplicate contribution order and double accumulation.
++  for (size_t k = 0; k < c.slots.size(); ++k)
++    if (c.slots[k] >= 0) out.valuePtr()[c.slots[k]] += v[k];
++}
++
++struct SymbolicCache {
++  int rows = -1;
++  std::vector<int> outer, inner;
++  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> solver;
++};
++
++static torch::Tensor cached_eigen_solve(Eigen::SparseMatrix<double>& matrix,
++    const Eigen::VectorXd& rhs, int n, int block) {
++  static thread_local SymbolicCache cache;
++  matrix.makeCompressed();
++  std::vector<int> outer(matrix.outerIndexPtr(), matrix.outerIndexPtr()+matrix.outerSize()+1);
++  std::vector<int> inner(matrix.innerIndexPtr(), matrix.innerIndexPtr()+matrix.nonZeros());
++  if (cache.rows != matrix.rows() || cache.outer != outer || cache.inner != inner) {
++    cache.rows = matrix.rows(); cache.outer = outer; cache.inner = inner;
++    cache.solver.analyzePattern(matrix);
++  }
++  cache.solver.factorize(matrix);
++  if (cache.solver.info() != Eigen::Success)
++    return torch::zeros({n,block}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32));
++  Eigen::VectorXd answer = cache.solver.solve(rhs);
++  return torch::from_blob(answer.data(), {n,block}, torch::kFloat64).to(torch::kCUDA).to(torch::kFloat32);
++}
++
++static void capture_solver_system(const std::vector<torch::Tensor>& terms,
++    const Eigen::SparseMatrix<double>& matrix, const Eigen::VectorXd& rhs, int n, float lm, float ep) {
++  const char* folder = std::getenv("DROIDW_CAPTURE_SYSTEMS");
++  if (!folder || terms.empty()) return;
++  static thread_local std::set<int> captured;
++  int bucket = n < 32 ? 0 : n < 128 ? 1 : n < 384 ? 2 : 3;
++  if (!captured.insert(bucket).second) return;
++  auto data = terms;
++  data.push_back(torch::tensor({double(lm),double(ep)}, torch::kFloat64));
++  Eigen::Matrix<double,Eigen::Dynamic,Eigen::Dynamic,Eigen::RowMajor> dense(matrix);
++  data.push_back(torch::from_blob(dense.data(), {matrix.rows(),matrix.cols()}, torch::kFloat64).clone());
++  data.push_back(torch::from_blob(const_cast<double*>(rhs.data()), {rhs.size()}, torch::kFloat64).clone());
++  torch::save(data, std::string(folder)+"/system_"+std::to_string(n)+".pt");
++}

@@ -1,0 +1,537 @@
+diff --git a/src/depth_video.py b/src/depth_video.py
+index 8179250..a461307 100644
+--- a/src/depth_video.py
++++ b/src/depth_video.py
+@@ -234,6 +234,9 @@ class DepthVideo:
+     def upsample(self, ix, mask):
+         """ upsample disparity """
+ 
++        if os.environ.get('DROIDW_SKIP_DENSE_OUTPUT') == '1':
++            return
++
+         disps_up = cvx_upsample(self.disps[ix].unsqueeze(-1), mask)
+         self.disps_up[ix] = disps_up.squeeze()
+ 
+@@ -773,6 +776,10 @@ class DepthVideo:
+         up (bool): if True, check on the orignial-scale depth map
+                    if False, check on the downsampled depth map
+         '''
++        if up and os.environ.get('DROIDW_SKIP_DENSE_FILTER') == '1':
++            with self.get_lock():
++                self.dirty[:] = False
++            return
+         if up:
+             with self.get_lock():
+                 dirty_index, = torch.where(self.dirty.clone())
+@@ -806,6 +813,14 @@ class DepthVideo:
+         self.npc_dirty[index_start:index_end] = True
+ 
+     def save_video(self,path:str):
++        if os.environ.get('DROIDW_SKIP_DENSE_OUTPUT') == '1':
++            # Preserve the original CPU pose inversion, but avoid computing
++            # and transferring dense depth/masks which trajectory export discards.
++            with self.get_lock():
++                poses = torch.stack([self.get_pose(i, 'cpu') for i in range(self.counter.value)]).numpy()
++                timestamps = self.timestamp[:self.counter.value].cpu().numpy()
++            np.savez(path, timestamps=timestamps, poses=poses)
++            return
+         poses = []
+         for i in range(self.counter.value):
+             depth, depth_mask, pose = self.get_depth_and_pose(i,'cpu')
+diff --git a/src/factor_graph.py b/src/factor_graph.py
+index b06b4bd..b4eb1b1 100644
+--- a/src/factor_graph.py
++++ b/src/factor_graph.py
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ import numpy as np
+ 
+@@ -472,6 +473,11 @@ class FactorGraph:
+                 d[(i-t0)*(t-t1) + (j-t1)] = np.inf
+ 
+         ix = torch.argsort(d)
++        if os.environ.get('DROIDW_CPU_EDGE_SELECTION') == '1':
++            # Keep CUDA's tie ordering, transfer once, then perform the exact
++            # same greedy suppression without one GPU sync per candidate.
++            d = d.cpu()
++            ix = ix.cpu()
+         for k in ix:
+             if d[k].item() > thresh:
+                 continue
+@@ -540,6 +546,9 @@ class FactorGraph:
+         vals, ix = torch.sort(d.reshape(-1), descending=False)
+         ix = ix[vals<=thresh]
+         ix = ix.tolist()
++        if os.environ.get('DROIDW_CPU_EDGE_SELECTION') == '1':
++            d = d.cpu()
++            rawd = rawd.cpu()
+ 
+         loop_edges = 0
+ 
+diff --git a/src/frontend.py b/src/frontend.py
+index a12cfd3..3e037b2 100644
+--- a/src/frontend.py
++++ b/src/frontend.py
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ from src.factor_graph import FactorGraph
+ from src.backend import Backend as LoopClosing
+@@ -122,7 +123,8 @@ class Frontend:
+ 
+         # update visualization
+         self.video.set_dirty(self.graph.ii.min(), self.t1)
+-        torch.cuda.empty_cache()
++        if os.environ.get('DROIDW_RETAIN_CUDA_CACHE') != '1':
++            torch.cuda.empty_cache()
+ 
+     def __initialize(self):
+         """ initialize the SLAM system, i.e. bootstrapping """
+@@ -223,4 +225,3 @@ class Frontend:
+         elif self.is_initialized and self.t1 < self.video.counter.value:    # t1: num of keyframes already processed, self.video.counter.value: num of keyframes in the video
+             self.__update(force_to_add_keyframe, event_writer)
+             self.video.update_valid_depth_mask()
+-
+diff --git a/src/lib/droid.cpp b/src/lib/droid.cpp
+index 0c3d910..38f40e0 100755
+--- a/src/lib/droid.cpp
++++ b/src/lib/droid.cpp
+@@ -284,7 +284,14 @@ torch::Tensor depth_filter(
+ }
+ 
+ 
++torch::Tensor affine_gradient_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, bool);
++std::vector<torch::Tensor> dino_tiling_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int);
++std::vector<torch::Tensor> uncertainty_tiling_test_cuda(torch::Tensor, torch::Tensor, torch::Tensor, int);
++
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("affine_gradient_test", &affine_gradient_test_cuda);
++  m.def("dino_tiling_test", &dino_tiling_test_cuda);
++  m.def("uncertainty_tiling_test", &uncertainty_tiling_test_cuda);
+   // bundle adjustment kernels
+   m.def("ba", &ba, "bundle adjustment");
+   m.def("frame_distance", &frame_distance, "frame_distance");
+@@ -297,4 +304,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("altcorr_backward", &altcorr_backward, "ALTCORR backward");
+   m.def("corr_index_forward", &corr_index_forward, "INDEX forward");
+   m.def("corr_index_backward", &corr_index_backward, "INDEX backward");
+-}
+\ No newline at end of file
++}
+diff --git a/src/lib/droid_kernels.cu b/src/lib/droid_kernels.cu
+index 9c171af..7a0156d 100755
+--- a/src/lib/droid_kernels.cu
++++ b/src/lib/droid_kernels.cu
+@@ -16,6 +16,7 @@
+ 
+ #include <vector>
+ #include <iostream>
++#include <cstdlib>
+ 
+ #include <ATen/ATen.h>
+ #include <ATen/NativeFunctions.h>
+@@ -1030,7 +1031,7 @@ __global__ void uncertainty_update_kernel(
+   const int ht = uncertainties.size(1);
+   const int wd = uncertainties.size(2);
+   const int dim_feat = dino_feats.size(1);
+-  for (int k=threadIdx.x; k<ht*wd; k+=blockDim.x) {   // blockDim.x should be 256
++  for (int k=blockIdx.y*blockDim.x+threadIdx.x; k<ht*wd; k+=blockDim.x*gridDim.y) {
+     float tmp = 0.0;
+     for (int c = 0; c < dim_feat; ++c) {
+       tmp += affine_weights[c] * dino_feats[idx][c][k/wd][k%wd];
+@@ -1042,7 +1043,30 @@ __global__ void uncertainty_update_kernel(
+   }
+ }
+ 
++struct AccumPlan {
++  torch::Tensor ix, jx, ptrs, idxs;
++};
++thread_local bool cache_accum_plans = false;
++thread_local std::vector<AccumPlan> accum_plans;
++struct AccumPlanScope {
++  AccumPlanScope() { cache_accum_plans = std::getenv("DROIDW_CACHE_ACCUM") != nullptr; accum_plans.clear(); }
++  ~AccumPlanScope() { cache_accum_plans = false; accum_plans.clear(); }
++};
++
+ torch::Tensor accum_cuda(torch::Tensor data, torch::Tensor ix, torch::Tensor jx) {
++  if (cache_accum_plans) {
++    for (const auto& plan : accum_plans) {
++      if (plan.ix.is_same(ix) && plan.jx.is_same(jx)) {
++        auto out = torch::zeros({jx.size(0), data.size(1)}, data.options());
++        accum_kernel<<<jx.size(0), THREADS>>>(
++          data.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++          plan.ptrs.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++          plan.idxs.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++          out.packed_accessor32<float,2,torch::RestrictPtrTraits>());
++        return out;
++      }
++    }
++  }
+   torch::Tensor ix_cpu = ix.to(torch::kCPU);
+   torch::Tensor jx_cpu = jx.to(torch::kCPU);
+   torch::Tensor inds = torch::argsort(ix_cpu);
+@@ -1081,6 +1105,7 @@ torch::Tensor accum_cuda(torch::Tensor data, torch::Tensor ix, torch::Tensor jx)
+ 
+   torch::Tensor ptrs = ptrs_cpu.to(torch::kCUDA);
+   torch::Tensor idxs = idxs_cpu.to(torch::kCUDA);
++  if (cache_accum_plans) accum_plans.push_back({ix, jx, ptrs, idxs});
+ 
+   torch::Tensor out = torch::zeros({jx.size(0), data.size(1)},
+     torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+@@ -1473,7 +1498,7 @@ __global__ void dino_feats_projective_transform_kernel(
+     return;
+   }
+ 
+-  if (thread_id == 0) {
++  if (thread_id == 0 && blockIdx.y == 0) {
+     atomicAdd(&kf_count[ix], 1.0f);
+     atomicAdd(&kf_count[jx], 1.0f);
+   }
+@@ -1545,7 +1570,7 @@ __global__ void dino_feats_projective_transform_kernel(
+ 
+   __syncthreads();
+ 
+-  GPU_1D_KERNEL_LOOP(k, ht*wd) {
++  for (int k=blockIdx.y*blockDim.x+threadIdx.x; k<ht*wd; k+=blockDim.x*gridDim.y) {
+ 
+     const int i = k / wd;
+     const int j = k % wd;
+@@ -1662,6 +1687,45 @@ __global__ void dino_feats_projective_transform_kernel(
+   __syncthreads();
+ }
+ 
++std::vector<torch::Tensor> dino_tiling_test_cuda(torch::Tensor features,
++    torch::Tensor poses, torch::Tensor disps, torch::Tensor intrinsics,
++    torch::Tensor ii, torch::Tensor jj, torch::Tensor uncertainty, int tiles) {
++  auto opts = features.options();
++  int n = ii.size(0), pixels = disps.size(1)*disps.size(2);
++  auto Ji = torch::zeros({n,pixels}, opts);
++  auto Jj = torch::zeros_like(Ji);
++  auto count = torch::zeros({features.size(0)}, opts);
++  auto loss = torch::zeros({n}, opts);
++  auto target = torch::zeros({1,1,1,1}, opts); // unused by this kernel
++  dino_feats_projective_transform_kernel<<<dim3(n,tiles), THREADS>>>(
++    target.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
++    uncertainty.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++    features.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
++    poses.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++    disps.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++    intrinsics.packed_accessor32<float,1,torch::RestrictPtrTraits>(),
++    ii.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++    jj.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++    Ji.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++    Jj.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++    count.packed_accessor32<float,1,torch::RestrictPtrTraits>(),
++    loss.packed_accessor32<float,1,torch::RestrictPtrTraits>(), false);
++  return {Ji,Jj,count};
++}
++
++std::vector<torch::Tensor> uncertainty_tiling_test_cuda(torch::Tensor features,
++    torch::Tensor weights, torch::Tensor indices, int tiles) {
++  auto y = torch::zeros({features.size(0),features.size(2),features.size(3)},features.options());
++  auto u = torch::zeros_like(y);
++  uncertainty_update_kernel<<<dim3(indices.size(0),tiles), THREADS>>>(
++    u.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++    y.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++    features.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
++    weights.packed_accessor32<float,1,torch::RestrictPtrTraits>(),
++    indices.packed_accessor32<long,1,torch::RestrictPtrTraits>());
++  return {u,y};
++}
++
+ __device__ float dino_feats_similarity_kernel(
+   const torch::PackedTensorAccessor32<float,4,torch::RestrictPtrTraits> dino_feats,
+   const int idx1,
+@@ -1760,6 +1824,74 @@ __global__ void linear_transform_kernel(
+   }
+ }
+ 
++// Same affine-gradient equation; avoid H*W atomic additions per channel.
++__global__ void affine_pixel_gradient_kernel(
++  const torch::PackedTensorAccessor32<float,2,torch::RestrictPtrTraits> J,
++  const torch::PackedTensorAccessor32<float,3,torch::RestrictPtrTraits> y,
++  const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> kx,
++  torch::PackedTensorAccessor32<float,2,torch::RestrictPtrTraits> gradient)
++{
++  int row = blockIdx.x;
++  int width = y.size(2);
++  GPU_1D_KERNEL_LOOP(k, gradient.size(1)) {
++    float derivative = 1.0 / (1.0 + 1.1 * expf(-y[kx[row]][k / width][k % width]));
++    gradient[row][k] = J[row][k] * derivative;
++  }
++}
++
++__global__ void affine_reduce_kernel(
++  const torch::PackedTensorAccessor32<float,2,torch::RestrictPtrTraits> gradient,
++  const torch::PackedTensorAccessor32<float,4,torch::RestrictPtrTraits> features,
++  const torch::PackedTensorAccessor32<long,1,torch::RestrictPtrTraits> kx,
++  torch::PackedTensorAccessor32<float,2,torch::RestrictPtrTraits> output)
++{
++  int row = blockIdx.x;
++  int channel = blockIdx.y;
++  int width = features.size(3);
++  float sum = 0.0f;
++  GPU_1D_KERNEL_LOOP(k, gradient.size(1)) {
++    float value = gradient[row][k];
++    if (channel < features.size(1)) value *= features[kx[row]][channel][k / width][k % width];
++    sum += value;
++  }
++  // Explicit synchronized tree reduction is valid on independently scheduled warps.
++  __shared__ float partial[THREADS];
++  partial[threadIdx.x] = sum;
++  __syncthreads();
++  for (int stride = THREADS / 2; stride > 0; stride /= 2) {
++    if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
++    __syncthreads();
++  }
++  if (threadIdx.x == 0) output[row][channel] = partial[0] / gradient.size(1);
++}
++
++torch::Tensor affine_gradient_test_cuda(torch::Tensor J, torch::Tensor features,
++    torch::Tensor y, torch::Tensor kx, bool fast) {
++  auto output = torch::zeros({kx.size(0), features.size(1) + 1}, J.options());
++  if (fast) {
++    auto gradient = torch::empty_like(J);
++    affine_pixel_gradient_kernel<<<kx.size(0), THREADS>>>(
++      J.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      y.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++      kx.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++      gradient.packed_accessor32<float,2,torch::RestrictPtrTraits>());
++    affine_reduce_kernel<<<dim3(kx.size(0), features.size(1) + 1), THREADS>>>(
++      gradient.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      features.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
++      kx.packed_accessor32<long,1,torch::RestrictPtrTraits>(),
++      output.packed_accessor32<float,2,torch::RestrictPtrTraits>());
++  } else {
++    linear_transform_kernel<<<kx.size(0), THREADS>>>(
++      J.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      output.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
++      features.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
++      y.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++      y.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
++      kx.packed_accessor32<long,1,torch::RestrictPtrTraits>());
++  }
++  return output;
++}
++
+ std::vector<torch::Tensor> ba_cuda(
+     torch::Tensor poses,        // [buffer, 7]
+     torch::Tensor disps,        // [buffer, height, width]
+@@ -1792,6 +1924,7 @@ std::vector<torch::Tensor> ba_cuda(
+     const bool enable_bidirectional_uncer,
+     const bool debug)
+ {
++  AccumPlanScope accum_scope;
+   auto opts = poses.options();
+   const int num = ii.size(0);
+   const int ht = disps.size(1);
+@@ -1914,7 +2047,8 @@ std::vector<torch::Tensor> ba_cuda(
+ 
+     if (enable_update_uncer)
+     {
+-      dino_feats_projective_transform_kernel<<<num, THREADS>>>(
++      int image_tiles = std::getenv("DROIDW_TILED_DINO") ? (ht*wd+THREADS-1)/THREADS : 1;
++      dino_feats_projective_transform_kernel<<<dim3(num, image_tiles), THREADS>>>(
+         targets.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+         uncertainties.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
+         dino_feats.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+@@ -1940,6 +2074,11 @@ std::vector<torch::Tensor> ba_cuda(
+ 
+       torch::Tensor J_total = coeff_data.unsqueeze(1) * (accum_cuda(Jii_data, ii, kx) + accum_cuda(Jjj_data, jj, kx)) + gamma_prior * J_prior;
+       if (enable_affine_transform) {
++        if (std::getenv("DROIDW_FAST_AFFINE")) {
++          // Preserve the original kernel's carried accumulator between BA iterations.
++          J_linear = affine_gradient_test_cuda(J_total, dino_feats, temp_y_cdot, kx, true)
++                     + J_linear / (ht * wd);
++        } else {
+         linear_transform_kernel<<<kx.size(0), THREADS>>>(
+           J_total.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
+           J_linear.packed_accessor32<float,2,torch::RestrictPtrTraits>(),
+@@ -1947,11 +2086,12 @@ std::vector<torch::Tensor> ba_cuda(
+           uncertainties.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
+           temp_y_cdot.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
+           kx.packed_accessor32<long,1,torch::RestrictPtrTraits>());
++        }
+         // get the mean of J_linear for the dimension of 0
+         torch::Tensor du = - lr * J_linear.mean(0);
+         affine_weights += (du - weight_decay * affine_weights);  // L2 regularization
+ 
+-        uncertainty_update_kernel<<<kx.size(0), THREADS>>>(
++        uncertainty_update_kernel<<<dim3(kx.size(0), image_tiles), THREADS>>>(
+           uncertainties.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
+           temp_y_cdot.packed_accessor32<float,3,torch::RestrictPtrTraits>(),
+           dino_feats.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+diff --git a/src/modules/droid_net/droid_net.py b/src/modules/droid_net/droid_net.py
+index eeb6de0..c531fa5 100755
+--- a/src/modules/droid_net/droid_net.py
++++ b/src/modules/droid_net/droid_net.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import os
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+@@ -75,7 +76,7 @@ class GraphAgg(nn.Module):
+         
+         net = self.relu(self.conv2(net))
+         eta = self.eta(net).view(batch, -1, ht, wd)
+-        upmask = self.upmask(net).view(batch, -1, 8*8*9, ht, wd)
++        upmask = None if os.environ.get('DROIDW_SKIP_DENSE_OUTPUT') == '1' else self.upmask(net).view(batch, -1, 8*8*9, ht, wd)
+ 
+         return 0.01 * eta, upmask
+ 
+@@ -133,6 +134,12 @@ class UpdateModule(nn.Module):
+         corr = corr.view(batch*num, -1, ht, wd)
+         flow = flow.view(batch*num, -1, ht, wd)
+ 
++        if os.environ.get('DROIDW_CHANNELS_LAST') == '1':
++            net = net.contiguous(memory_format=torch.channels_last)
++            inp = inp.contiguous(memory_format=torch.channels_last)
++            corr = corr.contiguous(memory_format=torch.channels_last)
++            flow = flow.contiguous(memory_format=torch.channels_last)
++
+         corr = self.corr_encoder(corr)
+         flow = self.flow_encoder(flow)
+         net = self.gru(net, inp, corr, flow)
+@@ -159,4 +166,3 @@ class DroidNet(nn.Module):
+         self.fnet = BasicEncoder(out_dim=128, norm_fn='instance')
+         self.cnet = BasicEncoder(out_dim=256, norm_fn='none')
+         self.update = UpdateModule()
+-
+diff --git a/src/slam.py b/src/slam.py
+index 0d5484c..5f33842 100755
+--- a/src/slam.py
++++ b/src/slam.py
+@@ -10,23 +10,38 @@ from src.modules.droid_net import DroidNet
+ from src.depth_video import DepthVideo
+ from src.trajectory_filler import PoseTrajectoryFiller
+ from src.utils.common import setup_seed, update_cam
+-from src.utils.Printer import Printer, FontColor
++from src.utils.Printer import Printer, FontColor, TrivialPrinter
+ from src.utils.eval_traj import kf_traj_eval, full_traj_eval, full_traj_fill
+ from src.utils.datasets import BaseDataset
+ from src.tracker import Tracker
+-from src.mapper import Mapper
++if os.environ.get('DROIDW_LEAN_STARTUP') != '1':
++    from src.mapper import Mapper
+ from src.backend import Backend
+ from src.utils.datasets import RGB_NoPose
+-from src.gui import gui_utils, slam_gui
+-from thirdparty.gaussian_splatting.scene.gaussian_model import GaussianModel
++if os.environ.get('DROIDW_LEAN_STARTUP') != '1':
++    from src.gui import gui_utils, slam_gui
++    from thirdparty.gaussian_splatting.scene.gaussian_model import GaussianModel
+ from torch.utils.tensorboard import SummaryWriter
+ from src.utils.sys_timer import timer
+ import ctypes
+ 
++class InlinePrinter(TrivialPrinter):
++    def __init__(self, total_img_num):
++        pass
++    def update_pbar(self):
++        pass
++    def pbar_ready(self):
++        pass
++    def terminate(self):
++        pass
++
+ class SLAM:
+     def __init__(self, cfg, stream: BaseDataset):
+         super(SLAM, self).__init__()
+         self.cfg = cfg
++        if os.environ.get('DROIDW_SKIP_DENSE_OUTPUT') == '1':
++            if cfg['mapping']['enable'] or cfg['gui'] or cfg['droidvis'] or cfg['debug'] or cfg['tracking']['uncertainty_params']['visualize']:
++                raise ValueError('Dense-output elision requires trajectory-only mode without visualization')
+         self.device = cfg["device"]
+         self.verbose: bool = cfg["verbose"]
+         self.logger = None
+@@ -38,13 +53,18 @@ class SLAM:
+ 
+         self.droid_net: DroidNet = DroidNet()
+ 
+-        self.printer = Printer(
++        printer_class = InlinePrinter if os.environ.get('DROIDW_INLINE_PRINTER') == '1' else Printer
++        self.printer = printer_class(
+             len(stream)
+         )  # use an additional process for printing all the info
+ 
+         self.load_pretrained(cfg)
+         self.droid_net.to(self.device).eval()
++        if os.environ.get('DROIDW_CHANNELS_LAST') == '1':
++            self.droid_net.to(memory_format=torch.channels_last)
+         self.droid_net.share_memory()
++        if os.environ.get('DROIDW_COMPILE_GRU') == '1':
++            self.droid_net.update.gru = torch.compile(self.droid_net.update.gru, dynamic=True)
+ 
+         self.num_running_thread = torch.zeros((1)).int()
+         self.num_running_thread.share_memory_()
+@@ -285,6 +305,18 @@ class SLAM:
+ 
+     def run(self):
+         mp.set_start_method("spawn", force=True)
++        if os.environ.get("DROIDW_SINGLE_PROCESS_TRACKING") == "1":
++            if self.cfg['mapping']['enable'] or self.cfg['gui'] or self.cfg['droidvis']:
++                raise ValueError("Single-process experiment requires trajectory-only mode")
++            self.num_running_thread[0] = 1
++            m_pipe, t_pipe = mp.Pipe()
++            try:
++                self.tracking(t_pipe)
++            finally:
++                m_pipe.close()
++                t_pipe.close()
++                self.printer.terminate()
++            return
+         exit_event = mp.Event()
+ 
+         m_pipe, t_pipe = mp.Pipe()
+diff --git a/src/tracker.py b/src/tracker.py
+index 23e474c..50366ba 100644
+--- a/src/tracker.py
++++ b/src/tracker.py
+@@ -56,6 +56,18 @@ class Tracker:
+         prev_ba_idx = 0
+ 
+         intrinsic = stream.get_intrinsic()
++        profiler = None
++        if os.environ.get('DROIDW_PROFILE') == '1':
++            def write_profile(p):
++                with open(os.path.join(self.output, 'torch-profile.txt'), 'w') as stream:
++                    stream.write(p.key_averages().table(sort_by='self_cuda_time_total', row_limit=60))
++                    stream.write('\nCPU:\n' + p.key_averages().table(sort_by='self_cpu_time_total', row_limit=60))
++            profiler = torch.profiler.profile(
++                activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
++                schedule=torch.profiler.schedule(wait=30, warmup=2, active=10, repeat=1),
++                on_trace_ready=write_profile,
++            )
++            profiler.start()
+         # for (timestamp, image, _, _) in tqdm(stream):
+         prefetch_workers = int(os.environ.get("DROIDW_FRAME_PREFETCH_WORKERS", "4"))
+         for i, frame in enumerate(ordered_frame_prefetch(stream, prefetch_workers)):
+@@ -139,8 +151,11 @@ class Tracker:
+ 
+             prev_kf_idx = curr_kf_idx
+             self.printer.update_pbar()
++            if profiler is not None:
++                profiler.step()
+ 
++        if profiler is not None:
++            profiler.stop()
+         self.pipe.send({"is_keyframe":True, "video_idx":None,
+                         "timestamp":None, "just_initialized": False, 
+                         "end":True})
+-
+diff --git a/src/trajectory_filler.py b/src/trajectory_filler.py
+index 592e84d..44ab5e0 100644
+--- a/src/trajectory_filler.py
++++ b/src/trajectory_filler.py
+@@ -33,5 +33,7 @@ class PoseTrajectoryFiller:
+         self.uncertainty_aware = cfg['tracking']["uncertainty_params"]['activate']        
+         
+     def setup_feature_extractor(self):
++        if os.environ.get('DROIDW_LEAN_STARTUP') == '1' and not self.cfg['traj_filler']['use_dino_features']:
++            return
+         if self.uncertainty_aware:
+             self.feat_extractor = get_feature_extractor(self.cfg)

@@ -1,0 +1,28 @@
+[project]
+name = "umi-101"
+version = "0.1.0"
+description = "Mono wrist-camera UMI pipeline for the SO-101 arm"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "lerobot[dataset,feetech,training]==0.6.1",
+    "modal>=1.0",
+    "numpy",
+    "opencv-python-headless",
+    "pandas>=2.3.3",
+    "pupil-apriltags>=1.0.4.post11",
+    "scipy",
+]
+
+[project.scripts]
+umi101 = "umi101.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/umi101"]
+
+[dependency-groups]
+dev = ["pytest"]

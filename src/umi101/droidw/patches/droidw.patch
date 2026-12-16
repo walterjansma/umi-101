@@ -1,0 +1,381 @@
+diff --git a/setup.py b/setup.py
+index 8afd1be..fc2c467 100644
+--- a/setup.py
++++ b/setup.py
+@@ -18,12 +18,6 @@ setup(
+             extra_compile_args={
+                 'cxx': ['-O3'],
+                 'nvcc': ['-O3',
+-                    '-gencode=arch=compute_60,code=sm_60',
+-                    '-gencode=arch=compute_61,code=sm_61',
+-                    '-gencode=arch=compute_70,code=sm_70',
+-                    '-gencode=arch=compute_75,code=sm_75',
+-                    '-gencode=arch=compute_80,code=sm_80',
+-                    '-gencode=arch=compute_86,code=sm_86',
+                 ]
+             }),
+     ],
+diff --git a/src/depth_video.py b/src/depth_video.py
+index 87f6304..6c81532 100644
+--- a/src/depth_video.py
++++ b/src/depth_video.py
+@@ -64,6 +64,13 @@ class DepthVideo:
+         self.depth_shift = torch.zeros(buffer,device=self.device, dtype=torch.float).share_memory_()
+         self.valid_depth_mask = torch.zeros(buffer, ht, wd, device=self.device, dtype=torch.bool).share_memory_()
+         self.valid_depth_mask_small = torch.zeros(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.bool).share_memory_()
++        self.dynamic_valid_masks = torch.ones(
++            buffer,
++            ht // self.down_scale,
++            wd // self.down_scale,
++            device=self.device,
++            dtype=torch.bool,
++        ).share_memory_()
+         ### feature attributes ###
+         self.fmaps = torch.zeros(buffer, 1, 128, ht//self.down_scale, wd//self.down_scale, dtype=torch.half, device=self.device).share_memory_()
+         self.nets = torch.zeros(buffer, 128, ht//self.down_scale, wd//self.down_scale, dtype=torch.half, device=self.device).share_memory_()
+@@ -173,6 +180,9 @@ class DepthVideo:
+             dino_feats_tmp = dino_feats_normalized  # [1, C, H, W]
+             C, H, W = dino_feats_tmp.shape[-3:]
+
++        if len(item) > 10 and item[10] is not None:
++            self.dynamic_valid_masks[index] = item[10].bool()
++
+     def __setitem__(self, index, item):
+         with self.get_lock():
+             self.__item_setter(index, item)
+@@ -803,6 +813,13 @@ class DepthVideo:
+         poses = torch.stack(poses,dim=0).numpy()
+
+         timestamps = self.timestamp[:self.counter.value].cpu().numpy()
++        if os.environ.get("DROIDW_TRAJECTORY_ONLY_SAVE") == "1":
++            np.savez(path, timestamps=timestamps, poses=poses)
++            self.printer.print(
++                f"Saved trajectory-only depth video: {path}",
++                FontColor.INFO,
++            )
++            return
+         images = self.images[:self.counter.value].cpu().numpy()
+         tum_poses = self.poses[:self.counter.value].cpu().numpy()
+         mono_disps = self.mono_disps_up[:self.counter.value].cpu().numpy()
+@@ -883,4 +900,4 @@ class DepthVideo:
+             depth_l1 = diff_depth_l1.sum() / (mask).sum()
+             depth_l1_list_max_4m.append(depth_l1.cpu().numpy())
+
+-        return np.asarray(depth_l1_list).mean(), np.asarray(depth_l1_list_max_4m).mean(), np.asarray(mask_list).mean()
+\ No newline at end of file
++        return np.asarray(depth_l1_list).mean(), np.asarray(depth_l1_list_max_4m).mean(), np.asarray(mask_list).mean()
+diff --git a/src/factor_graph.py b/src/factor_graph.py
+index 0b208fa..6939362 100644
+--- a/src/factor_graph.py
++++ b/src/factor_graph.py
+@@ -3,6 +3,7 @@ import numpy as np
+
+ from src.modules.droid_net import CorrBlock, AltCorrBlock
+ import src.geom.projective_ops as pops
++from src.static_mask import build_static_valid_mask
+ from copy import deepcopy
+
+
+@@ -20,6 +21,17 @@ class FactorGraph:
+         self.wd = wd = video.wd // self.video.down_scale
+
+         self.coords0 = pops.coords_grid(ht, wd, device=device)
++        static_valid_mask = build_static_valid_mask(
++            video.cfg,
++            ht,
++            wd,
++            device=device,
++        )
++        self.static_valid_mask = (
++            None
++            if static_valid_mask is None
++            else static_valid_mask[None, None, :, :, None]
++        )
+         self.ii = torch.as_tensor([], dtype=torch.long, device=device)
+         self.jj = torch.as_tensor([], dtype=torch.long, device=device)
+         self.age = torch.as_tensor([], dtype=torch.long, device=device)
+@@ -205,6 +217,7 @@ class FactorGraph:
+             # self.video.mono_disps_mask_up[ix] = self.video.mono_disps_mask_up[ix+1]
+             self.video.valid_depth_mask[ix] = self.video.valid_depth_mask[ix+1]
+             self.video.valid_depth_mask_small[ix] = self.video.valid_depth_mask_small[ix+1]
++            self.video.dynamic_valid_masks[ix] = self.video.dynamic_valid_masks[ix+1]
+
+             self.video.nets[ix] = self.video.nets[ix+1]
+             self.video.inps[ix] = self.video.inps[ix+1]
+@@ -255,6 +268,9 @@ class FactorGraph:
+         with torch.amp.autocast('cuda',enabled=False):
+             self.target = coords1 + delta.to(dtype=torch.float)                     # update target as the reprojected coordinates + delta
+             self.weight = weight.to(dtype=torch.float)
++            if self.static_valid_mask is not None:
++                self.weight *= self.static_valid_mask
++            self.weight *= self.video.dynamic_valid_masks[self.ii][None, :, :, :, None]
+
+             self.damping[torch.unique(self.ii)] = damping
+
+@@ -319,7 +335,11 @@ class FactorGraph:
+
+                 self.net[:,v] = net
+                 self.target[:,v] = coords1[:,v] + delta.float()
+-                self.weight[:,v] = weight.float()
++                weight = weight.float()
++                if self.static_valid_mask is not None:
++                    weight *= self.static_valid_mask
++                weight *= self.video.dynamic_valid_masks[iis][None, :, :, :, None]
++                self.weight[:,v] = weight
+                 self.damping[torch.unique(iis)] = damping
+
+             damping = .2 * self.damping[torch.unique(self.ii)].contiguous() + EP
+@@ -563,4 +583,4 @@ class FactorGraph:
+         self.add_factors(ii, jj, remove=True)
+         edge_num = len(self.ii)
+
+-        return edge_num
+\ No newline at end of file
++        return edge_num
+diff --git a/src/lib/altcorr_kernel.cu b/src/lib/altcorr_kernel.cu
+index be2008f..2f18dfe 100755
+--- a/src/lib/altcorr_kernel.cu
++++ b/src/lib/altcorr_kernel.cu
+@@ -317,7 +317,7 @@ std::vector<torch::Tensor> altcorr_cuda_forward(
+   const dim3 threads(BLOCK_H, BLOCK_W);
+
+
+-  AT_DISPATCH_FLOATING_TYPES_AND_HALF(fmap1.type(), "altcorr_forward_kernel", ([&] {
++  AT_DISPATCH_FLOATING_TYPES_AND_HALF(fmap1.scalar_type(), "altcorr_forward_kernel", ([&] {
+     altcorr_forward_kernel<scalar_t><<<blocks, threads>>>(
+         fmap1.packed_accessor32<scalar_t,4,torch::RestrictPtrTraits>(),
+         fmap2.packed_accessor32<scalar_t,4,torch::RestrictPtrTraits>(),
+@@ -364,4 +364,4 @@ std::vector<torch::Tensor> altcorr_cuda_backward(
+     radius);
+
+   return {fmap1_grad, fmap2_grad, coords_grad};
+-}
+\ No newline at end of file
++}
+diff --git a/src/lib/correlation_kernels.cu b/src/lib/correlation_kernels.cu
+index b67d47e..a52b65d 100755
+--- a/src/lib/correlation_kernels.cu
++++ b/src/lib/correlation_kernels.cu
+@@ -153,7 +153,7 @@ std::vector<torch::Tensor> corr_index_cuda_forward(
+   torch::Tensor corr = torch::zeros(
+     {batch_size, 2*radius+1, 2*radius+1, ht, wd}, opts);
+
+-  AT_DISPATCH_FLOATING_TYPES_AND_HALF(volume.type(), "sampler_forward_kernel", ([&] {
++  AT_DISPATCH_FLOATING_TYPES_AND_HALF(volume.scalar_type(), "sampler_forward_kernel", ([&] {
+     corr_index_forward_kernel<scalar_t><<<blocks, threads>>>(
+       volume.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+       coords.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+@@ -184,7 +184,7 @@ std::vector<torch::Tensor> corr_index_cuda_backward(
+   const dim3 threads(BLOCK, BLOCK);
+
+
+-  AT_DISPATCH_FLOATING_TYPES_AND_HALF(volume.type(), "sampler_backward_kernel", ([&] {
++  AT_DISPATCH_FLOATING_TYPES_AND_HALF(volume.scalar_type(), "sampler_backward_kernel", ([&] {
+     corr_index_backward_kernel<scalar_t><<<blocks, threads>>>(
+       coords.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+       corr_grad.packed_accessor32<scalar_t,5,torch::RestrictPtrTraits>(),
+@@ -193,4 +193,4 @@ std::vector<torch::Tensor> corr_index_cuda_backward(
+    }));
+
+   return {volume_grad};
+-}
+\ No newline at end of file
++}
+diff --git a/src/motion_filter.py b/src/motion_filter.py
+index c46b3b0..b6b81ac 100644
+--- a/src/motion_filter.py
++++ b/src/motion_filter.py
+@@ -6,6 +6,8 @@ from src.modules.droid_net import CorrBlock
+ from src.utils.mono_priors.metric_depth_estimators import get_metric_depth_estimator, predict_metric_depth
+ from src.utils.datasets import load_metric_depth, load_img_feature
+ from src.utils.mono_priors.img_feature_extractors import predict_img_features, get_feature_extractor
++from src.static_mask import build_static_valid_mask
++from src.dynamic_mask import load_dynamic_valid_mask
+
+ class MotionFilter:
+     """ This class is used to filter incoming frames and extract features
+@@ -32,6 +34,8 @@ class MotionFilter:
+         self.uncertainty_aware = cfg['tracking']["uncertainty_params"]['activate']
+         self.save_dir = cfg['data']['output'] + '/' + cfg['scene']
+         self.metric_depth_estimator = get_metric_depth_estimator(cfg)
++        self.static_valid_mask = None
++        self.last_dynamic_valid_mask = None
+         if cfg['mapping']["uncertainty_params"]['activate']:
+             # If mapping needs dino features, we still need feature extractor
+             self.feat_extractor = get_feature_extractor(cfg)
+@@ -62,6 +66,14 @@ class MotionFilter:
+
+         # extract features
+         gmap = self.__feature_encoder(inputs)       # [1, 128, 45, 80]
++        current_dynamic_valid_mask = load_dynamic_valid_mask(
++            self.cfg,
++            tstamp,
++            ht,
++            wd,
++            device=self.device,
++            dtype=gmap.dtype,
++        )
+
+         force_to_add_keyframe = False
+
+@@ -77,7 +89,8 @@ class MotionFilter:
+                 if self.cfg['mapping']["uncertainty_params"]['activate']:
+                     # If mapping needs dino features, we predict here and store the value in local disk
+                     _ = predict_img_features(self.feat_extractor,tstamp,image,self.cfg,self.device,save_feat=True)
+-            self.video.append(tstamp, image[0], Id, 1.0, mono_depth, intrinsics / float(self.video.down_scale), gmap, net[0,0], inp[0,0], dino_features)
++            self.video.append(tstamp, image[0], Id, 1.0, mono_depth, intrinsics / float(self.video.down_scale), gmap, net[0,0], inp[0,0], dino_features, current_dynamic_valid_mask)
++            self.last_dynamic_valid_mask = current_dynamic_valid_mask
+         ### only add new frame if there is enough motion ###
+         else:
+             # index correlation volume
+@@ -94,7 +107,32 @@ class MotionFilter:
+
+
+             # check motion magnitue / add new frame to video
+-            if delta.norm(dim=-1).mean().item() > self.thresh or force_to_add_keyframe:
++            flow_magnitude = delta.norm(dim=-1)
++            if self.static_valid_mask is None:
++                self.static_valid_mask = build_static_valid_mask(
++                    self.cfg,
++                    ht,
++                    wd,
++                    device=self.device,
++                    dtype=flow_magnitude.dtype,
++                )
++                if self.static_valid_mask is not None:
++                    self.static_valid_mask = self.static_valid_mask[None, None]
++            valid_mask = self.static_valid_mask
++            if current_dynamic_valid_mask is not None:
++                dynamic_valid = current_dynamic_valid_mask[None, None]
++                if self.last_dynamic_valid_mask is not None:
++                    dynamic_valid = dynamic_valid * self.last_dynamic_valid_mask[None, None]
++                valid_mask = dynamic_valid if valid_mask is None else valid_mask * dynamic_valid
++            if valid_mask is None:
++                mean_flow = flow_magnitude.mean()
++            else:
++                mean_flow = (
++                    (flow_magnitude * valid_mask).sum()
++                    / valid_mask.sum().clamp_min(1.0)
++                )
++
++            if mean_flow.item() > self.thresh or force_to_add_keyframe:
+                 self.count = 0
+                 net, inp = self.__context_encoder(inputs[:,[0]])
+                 self.net, self.inp, self.fmap = net, inp, gmap
+@@ -107,7 +145,8 @@ class MotionFilter:
+                         # if mapping needs dino features, we predict here and store the value in local disk
+                         _ = predict_img_features(self.feat_extractor,tstamp,image,self.cfg,self.device,save_feat=True)
+                 # add new frame to video, all params
+-                self.video.append(tstamp, image[0], None, None, mono_depth, intrinsics / float(self.video.down_scale), gmap, net[0], inp[0], dino_features)     # video.counter += 1
++                self.video.append(tstamp, image[0], None, None, mono_depth, intrinsics / float(self.video.down_scale), gmap, net[0], inp[0], dino_features, current_dynamic_valid_mask)     # video.counter += 1
++                self.last_dynamic_valid_mask = current_dynamic_valid_mask
+                 # gmap: torch.Size([1, 128, 45, 80]) net[0]: [128, 45, 80] inp: [1, 128, 45, 80], dino_features: [25, 45, 384]
+             else:
+                 self.count += 1
+diff --git a/src/dynamic_mask.py b/src/dynamic_mask.py
+new file mode 100644
+index 0000000..1298adc
+--- /dev/null
++++ b/src/dynamic_mask.py
+@@ -0,0 +1,36 @@
++"""Load optional per-frame exclusion masks for tracking and bundle adjustment."""
++
++from pathlib import Path
++
++import cv2
++import torch
++
++
++def load_dynamic_valid_mask(
++    cfg,
++    timestamp,
++    height,
++    width,
++    *,
++    device,
++    dtype=torch.float32,
++):
++    """Return a low-resolution valid-pixel mask, or ``None`` when disabled.
++
++    Input PNGs use white for excluded/dynamic pixels and black for valid pixels.
++    Filenames are the zero-padded integer stream timestamps.
++    """
++    dynamic_cfg = cfg.get("tracking", {}).get("dynamic_mask", {})
++    if not dynamic_cfg.get("enabled", False):
++        return None
++
++    directory = Path(dynamic_cfg["directory"])
++    path = directory / f"{int(timestamp):06d}.png"
++    mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
++    if mask is None:
++        return torch.ones((height, width), device=device, dtype=dtype)
++
++    excluded = cv2.resize(mask, (width, height), interpolation=cv2.INTER_AREA)
++    threshold = float(dynamic_cfg.get("lowres_excluded_fraction", 0.15)) * 255.0
++    valid = torch.from_numpy(excluded < threshold)
++    return valid.to(device=device, dtype=dtype)
+diff --git a/src/static_mask.py b/src/static_mask.py
+new file mode 100644
+index 0000000..d51efdd
+--- /dev/null
++++ b/src/static_mask.py
+@@ -0,0 +1,38 @@
++from __future__ import annotations
++
++import cv2
++import numpy as np
++import torch
++
++
++def build_static_valid_mask(
++    cfg: dict,
++    height: int,
++    width: int,
++    *,
++    device: str,
++    dtype: torch.dtype = torch.float32,
++) -> torch.Tensor | None:
++    """Return a low-resolution 1/0 mask for fixed camera-coordinate exclusions."""
++    specification = cfg.get("tracking", {}).get("static_mask", {})
++    if not specification.get("enabled", False):
++        return None
++    polygons = specification.get("polygons", [])
++    if not polygons:
++        return None
++
++    valid = np.ones((height, width), dtype=np.float32)
++    for polygon in polygons:
++        vertices = np.asarray(
++            [
++                [
++                    int(round(float(x) * (width - 1))),
++                    int(round(float(y) * (height - 1))),
++                ]
++                for x, y in polygon
++            ],
++            dtype=np.int32,
++        )
++        if len(vertices) >= 3:
++            cv2.fillPoly(valid, [vertices], 0.0)
++    return torch.as_tensor(valid, device=device, dtype=dtype)
+diff --git a/src/slam.py b/src/slam.py
+index 17b2753..868e82a 100755
+--- a/src/slam.py
++++ b/src/slam.py
+@@ -161,7 +161,15 @@ class SLAM:
+                 )
+
+         if self.cfg["tracking"]["backend"]["final_ba"]:
+-            self.backend()
++            try:
++                self.backend()
++            except torch.OutOfMemoryError as error:
++                self.printer.print(
++                    f"Skipping final global BA after CUDA OOM: {error}",
++                    FontColor.ERROR,
++                )
++                torch.cuda.empty_cache()
++                self.video.metric_depth_reg = self.cfg["tracking"]["backend"]["metric_depth_reg"]
+
+         self.video.save_video(f"{self.save_dir}/video.npz")
+         if not isinstance(self.stream, RGB_NoPose):

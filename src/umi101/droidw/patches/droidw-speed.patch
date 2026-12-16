@@ -1,0 +1,181 @@
+diff --git a/src/tracker.py b/src/tracker.py
+index 26ef06e..23e474c 100644
+--- a/src/tracker.py
++++ b/src/tracker.py
+@@ -4,7 +4,7 @@ from src.backend import Backend
+ import torch
+ from colorama import Fore, Style
+ from multiprocessing.connection import Connection
+-from src.utils.datasets import BaseDataset
++from src.utils.datasets import BaseDataset, ordered_frame_prefetch
+ from src.utils.Printer import Printer,FontColor
+ from src.utils.datasets import RGB_NoPose
+ from src.utils.eval_traj import kf_traj_eval, full_traj_eval
+@@ -57,8 +57,9 @@ class Tracker:
+ 
+         intrinsic = stream.get_intrinsic()
+         # for (timestamp, image, _, _) in tqdm(stream):
+-        for i in range(len(stream)):        # iterate through the stream
+-            timestamp, image, _, _ = stream[i]
++        prefetch_workers = int(os.environ.get("DROIDW_FRAME_PREFETCH_WORKERS", "4"))
++        for i, frame in enumerate(ordered_frame_prefetch(stream, prefetch_workers)):
++            timestamp, image, _, _ = frame
+             with torch.no_grad():
+                 starting_count = self.video.counter.value
+ 
+@@ -143,4 +144,3 @@ class Tracker:
+                         "timestamp":None, "just_initialized": False, 
+                         "end":True})
+ 
+-                
+\ No newline at end of file
+diff --git a/src/trajectory_filler.py b/src/trajectory_filler.py
+index c7cd884..592e84d 100644
+--- a/src/trajectory_filler.py
++++ b/src/trajectory_filler.py
+@@ -1,9 +1,11 @@
++import os
++
+ import torch
+ import lietorch
+ from lietorch import SE3
+ from src.factor_graph import FactorGraph
+ from tqdm import tqdm
+-from src.utils.datasets import BaseDataset
++from src.utils.datasets import BaseDataset, ordered_frame_prefetch
+ from src.utils.Printer import FontColor
+ from src.utils.mono_priors.img_feature_extractors import predict_img_features, get_feature_extractor
+ 
+@@ -113,7 +115,11 @@ class PoseTrajectoryFiller:
+ 
+         self.printer.print("Filling full trajectory ...",FontColor.INFO)
+         intrinsic = image_stream.get_intrinsic()
+-        for (timestamp, image, _ , _)  in tqdm(image_stream):
++        prefetch_workers = int(os.environ.get("DROIDW_FRAME_PREFETCH_WORKERS", "4"))
++        for (timestamp, image, _ , _) in tqdm(
++            ordered_frame_prefetch(image_stream, prefetch_workers),
++            total=len(image_stream),
++        ):
+             timestamps.append(timestamp)
+             images.append(image)
+             intrinsics.append(intrinsic)
+@@ -139,4 +145,4 @@ class PoseTrajectoryFiller:
+                 dino_feats += dino_features
+ 
+         # stitch pose segments together
+-        return lietorch.cat(pose_list, dim=0), dino_feats
+\ No newline at end of file
++        return lietorch.cat(pose_list, dim=0), dino_feats
+diff --git a/src/utils/datasets.py b/src/utils/datasets.py
+index b02f896..e6a344a 100644
+--- a/src/utils/datasets.py
++++ b/src/utils/datasets.py
+@@ -1,6 +1,8 @@
+ import glob
+ import os
+ import math
++import concurrent.futures
++from collections import deque
+ 
+ import cv2
+ import numpy as np
+@@ -11,6 +13,29 @@ from thirdparty.gaussian_splatting.utils.graphics_utils import focal2fov
+ import src.utils.colmap_read_model as read_model
+ from scipy.spatial.transform import Rotation
+ 
++
++def ordered_frame_prefetch(stream, workers=4):
++    """Decode frames concurrently while yielding them in exact input order."""
++    if workers <= 0:
++        for index in range(len(stream)):
++            yield stream[index]
++        return
++
++    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
++        pending = deque()
++        next_index = 0
++        window = workers * 2
++        while next_index < min(window, len(stream)):
++            pending.append(executor.submit(stream.__getitem__, next_index))
++            next_index += 1
++
++        while pending:
++            yield pending.popleft().result()
++            if next_index < len(stream):
++                pending.append(executor.submit(stream.__getitem__, next_index))
++                next_index += 1
++
++
+ def readEXR_onlydepth(filename):
+     """
+     Read depth data from EXR image file.
+diff --git a/src/utils/mono_priors/metric_depth_estimators.py b/src/utils/mono_priors/metric_depth_estimators.py
+index a4793f1..471fe33 100644
+--- a/src/utils/mono_priors/metric_depth_estimators.py
++++ b/src/utils/mono_priors/metric_depth_estimators.py
+@@ -1,3 +1,5 @@
++import types
++
+ import numpy as np
+ import torch
+ import torch.nn.functional as F
+@@ -11,6 +13,47 @@ from thirdparty.depth_anything_v2.metric_depth.depth_anything_v2.dpt import (
+ from src.utils.sys_timer import timer
+ 
+ 
++def _sdpa_attention_forward(module, x, attn_bias=None):
++    """Run Metric3D's eval-time attention equation through fused SDPA."""
++    batch, tokens, channels = x.shape
++    qkv = module.qkv(x).reshape(
++        batch,
++        tokens,
++        3,
++        module.num_heads,
++        channels // module.num_heads,
++    )
++    query, key, value = qkv.unbind(dim=2)
++    query = query.transpose(1, 2)
++    key = key.transpose(1, 2)
++    value = value.transpose(1, 2)
++    if attn_bias is not None:
++        attn_bias = attn_bias[:, :, :tokens]
++    output = F.scaled_dot_product_attention(
++        query,
++        key,
++        value,
++        attn_mask=attn_bias,
++        dropout_p=0.0,
++        scale=module.scale,
++    )
++    output = output.transpose(1, 2).reshape(batch, tokens, channels)
++    return module.proj_drop(module.proj(output))
++
++
++def _enable_metric3d_sdpa(model):
++    replaced = 0
++    for module in model.modules():
++        if (
++            module.__class__.__name__ in {"Attention", "MemEffAttention"}
++            and getattr(module, "tuning_mode", None) is None
++        ):
++            module.forward = types.MethodType(_sdpa_attention_forward, module)
++            replaced += 1
++    if replaced == 0:
++        raise RuntimeError("no compatible Metric3D attention modules found")
++
++
+ def get_metric_depth_estimator(cfg: Dict) -> torch.nn.Module:
+     """
+     Get the metric depth estimator model based on the configuration.
+@@ -32,7 +75,10 @@ def get_metric_depth_estimator(cfg: Dict) -> torch.nn.Module:
+     else:
+         # If use other metric depth estimator as prior, write the code here
+         raise NotImplementedError("Unsupported depth model")
+-    return model.to(device).eval()
++    model = model.to(device).eval()
++    if "metric3d_vit" in depth_model:
++        _enable_metric3d_sdpa(model)
++    return model
+ 
+ 
+ def _create_dpt2_model(depth_model: str) -> DepthAnythingV2:

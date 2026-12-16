@@ -1,0 +1,7 @@
+{
+  "follower_port": "/dev/tty.usbmodem5B910297181",
+  "follower_id": "my_followe",
+  "leader_port": "/dev/tty.usbmodem5B790144231",
+  "leader_id": "my_leader",
+  "cameras": "{ wrist: {type: opencv, index_or_path: 0, width: 1280, height: 720, fps: 30, fourcc: MJPG} }"
+}
